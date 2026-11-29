@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "autostart.h"
 #include "icon.h"
 #include "rd_agent.h"
 #include "web.h"
@@ -133,34 +134,36 @@ static const wchar_t *state_text(void)
     }
 }
 
-/* ---------------- start at login (HKCU Run) ---------------- */
+/* ---------------- start at login (autostart.c) ---------------- */
 
-static const wchar_t RUN_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static void layout(void);
 
-static int login_enabled(void)
+static void set_login_ui(int on)
 {
-    HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_READ, &k))
-        return 0;
-    int on = RegQueryValueExW(k, L"RemoDroid", NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
-    RegCloseKey(k);
-    return on;
+    wchar_t err[512];
+    if (rd_autostart_set(on, err, 512) < 0) {
+        rd_autostart_t after;
+        wchar_t prob[RD_AUTOSTART_PATH_MAX + 128] = L"";
+        int has_prob = rd_autostart_get(&after, NULL, 0) == 0 && rd_autostart_problem(&after, prob, RD_AUTOSTART_PATH_MAX + 128);
+        wchar_t msg[RD_AUTOSTART_PATH_MAX + 768];
+        if (has_prob)
+            swprintf(msg, RD_AUTOSTART_PATH_MAX + 768,
+                     L"Could not turn Start at login %ls.\n\n%ls\n\nCurrent state: %ls.",
+                     on ? L"on" : L"off", err, prob);
+        else
+            swprintf(msg, RD_AUTOSTART_PATH_MAX + 768, L"Could not turn Start at login %ls.\n\n%ls",
+                     on ? L"on" : L"off", err);
+        MessageBoxW(g_win, msg, L"RemoDroid — Start at login", MB_OK | MB_ICONWARNING);
+    }
+    if (g_win)
+        layout();
 }
 
-static void set_login(int on)
+static void toggle_login(void)
 {
-    HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k))
-        return;
-    if (on) {
-        wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
-        GetModuleFileNameW(NULL, exe, MAX_PATH);
-        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --background", exe);
-        RegSetValueExW(k, L"RemoDroid", 0, REG_SZ, (const BYTE *)cmd, (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
-    } else {
-        RegDeleteValueW(k, L"RemoDroid");
-    }
-    RegCloseKey(k);
+    rd_autostart_t before;
+    int rc = rd_autostart_get(&before, NULL, 0);
+    set_login_ui(rc < 0 || !rd_autostart_on(&before));
 }
 
 /* ---------------- windows of elevated programs (remodroid-input.exe) ---------------- */
@@ -271,7 +274,12 @@ static void tray_menu(int x, int y)
     AppendMenuW(m, MF_STRING, ID_FILES, L"File Transfer");
     AppendMenuW(m, MF_STRING, ID_LOG, L"Show log");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING | (login_enabled() ? MF_CHECKED : 0), ID_LOGIN, L"Start at login");
+    rd_autostart_t as;
+    int as_rc = rd_autostart_get(&as, NULL, 0);
+    const wchar_t *login_label = as_rc < 0 ? L"Start at login (unknown)"
+                                 : rd_autostart_problem(&as, NULL, 0) ? L"Start at login (needs repair)"
+                                                                      : L"Start at login";
+    AppendMenuW(m, MF_STRING | (as_rc == 0 && rd_autostart_on(&as) ? MF_CHECKED : 0), ID_LOGIN, login_label);
     AppendMenuW(m, MF_STRING | (admin_enabled() ? MF_CHECKED : 0), ID_ADMIN, L"Control administrator windows and the lock screen…");
     AppendMenuW(m, MF_STRING, ID_QUIT, L"Quit RemoDroid");
     SetForegroundWindow(g_tray); /* so the menu closes when clicking elsewhere */
@@ -284,7 +292,7 @@ static void tray_menu(int x, int y)
     case ID_WINDOW: show_window(); break;
     case ID_FILES: show_files(); break;
     case ID_LOG: show_log(); break;
-    case ID_LOGIN: set_login(!login_enabled()); break;
+    case ID_LOGIN: toggle_login(); break;
     case ID_ADMIN: set_admin(!admin_enabled()); break;
     case ID_QUIT: PostMessageW(g_tray, WM_CLOSE, 0, 0); break;
     }
@@ -415,7 +423,12 @@ static void layout(void)
         y += 46;
     }
     CheckDlgButton(g_win, IDC_VIEWONLY, g_st.view_only ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(g_win, IDC_LOGIN, login_enabled() ? BST_CHECKED : BST_UNCHECKED);
+    rd_autostart_t as;
+    int as_rc = rd_autostart_get(&as, NULL, 0);
+    CheckDlgButton(g_win, IDC_LOGIN, as_rc == 0 && rd_autostart_on(&as) ? BST_CHECKED : BST_UNCHECKED);
+    SetDlgItemTextW(g_win, IDC_LOGIN,
+                    as_rc == 0 && rd_autostart_problem(&as, NULL, 0) ? L"Start RemoDroid when I log in (needs repair)"
+                                                                     : L"Start RemoDroid when I log in");
     place(IDC_VIEWONLY, X, y, FW, 24, 1);
     y += 28;
     place(IDC_LOGIN, X, y, FW, 24, 1);
@@ -1262,7 +1275,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case IDC_VIEWONLY:
             rd_agent_set("desktop.view_only", IsDlgButtonChecked(h, IDC_VIEWONLY) ? "true" : "false");
             return 0;
-        case IDC_LOGIN: set_login(IsDlgButtonChecked(h, IDC_LOGIN) == BST_CHECKED); return 0;
+        case IDC_LOGIN: set_login_ui(IsDlgButtonChecked(h, IDC_LOGIN) == BST_CHECKED); return 0;
         case IDC_SHOWLOG: show_log(); return 0;
         case IDC_FILES: show_files(); return 0;
         }

@@ -169,9 +169,21 @@ try {
     }
 
     # ---------------- start at login, and start ----------------
+    $prefKey = 'HKCU:\Software\RemoDroid'
+    $prefProps = Get-ItemProperty -Path $prefKey -Name StartAtLogin -ErrorAction SilentlyContinue
+    $pref = if ($null -ne $prefProps -and $null -ne $prefProps.StartAtLogin) { [int]$prefProps.StartAtLogin } else { $null }
     $cmd = "`"$exe`" --background"
-    if ($fresh -or $runValue) {
+    if ($pref -eq 0) {
+        if ($runValue) { Remove-ItemProperty -Path $runKey -Name RemoDroid -ErrorAction SilentlyContinue }
+    } elseif ($pref -eq 1 -or $fresh -or $runValue) {
+        if (-not (Test-Path $runKey)) { New-Item -Path $runKey -Force | Out-Null }
         if ($runValue -ne $cmd) { Set-ItemProperty -Path $runKey -Name RemoDroid -Value $cmd; Say 'Starts at login' }
+        if (-not (Test-Path $prefKey)) { New-Item -Path $prefKey -Force | Out-Null }
+        Set-ItemProperty -Path $prefKey -Name StartAtLogin -Value 1 -Type DWord
+        $approved = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run' -Name RemoDroid -ErrorAction SilentlyContinue).RemoDroid
+        if ($approved -and $approved.Length -gt 0 -and (($approved[0] -band 1) -eq 1)) {
+            Warn 'Start at login is switched off in Windows Startup apps; enable it there or in the RemoDroid tray menu.'
+        }
     }
     $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\RemoDroid.lnk'
     if ($fresh -or -not (Test-Path $lnk)) {   # in Start, as an installer would
