@@ -99,8 +99,12 @@ try {
             Where-Object { $_.Path -and ((Split-Path $_.Path) -eq $dir) }
         if ($stop) {
             Say 'Stopping RemoDroid'
-            $stop | Stop-Process -Force
-            $stop | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
+            try {
+                $stop | Stop-Process -Force -ErrorAction Stop
+                $stop | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
+            } catch {
+                Warn 'RemoDroid is running as administrator; stopping it in the administrator step'
+            }
         }
         New-Item -ItemType Directory -Path $dir -Force -ErrorAction SilentlyContinue | Out-Null
         try {
@@ -134,8 +138,19 @@ try {
         Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' })
     $wantRule = -not ($rules | Where-Object { $_.Action -eq 'Allow' }) -or [bool]($rules | Where-Object { $_.Action -eq 'Block' })
 
+    $prefKey = 'HKCU:\Software\RemoDroid'
+    $prefProps = Get-ItemProperty -Path $prefKey -Name StartAtLogin -ErrorAction SilentlyContinue
+    $pref = if ($null -ne $prefProps -and $null -ne $prefProps.StartAtLogin) { [int]$prefProps.StartAtLogin } else { $null }
+    $taskExists = $false
+    try { $taskExists = $null -ne (Get-ScheduledTask -TaskName 'RemoDroid' -ErrorAction SilentlyContinue) } catch {}
+    $wantTask = ($pref -eq 1) -or ($null -eq $pref -and ($fresh -or $runValue -or $taskExists))
+    $removeTask = ($pref -eq 0) -and $taskExists
+    $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+
     $lines = @()
     if (-not $copied -and $src) {
+        $lines += "Get-Process -Name RemoDroid, remodroid-desktopd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"
+        $lines += "Start-Sleep -Milliseconds 500"
         $lines += "New-Item -ItemType Directory -Path '$dir' -Force | Out-Null"
         $lines += "Copy-Item -Path '$(Join-Path $src '*')' -Destination '$dir' -Force"
         $lines += "Set-Content -Path '$verFile' -Value '$ver' -Encoding ASCII"
@@ -146,11 +161,22 @@ try {
         $lines += "Get-NetFirewallRule -DisplayName 'RemoDroid' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"
         $lines += "New-NetFirewallRule -DisplayName 'RemoDroid' -Description 'RemoDroid: video and input straight from this computer (peer to peer)' -Direction Inbound -Program '$exe' -Action Allow -Profile Any | Out-Null"
     }
+    if ($wantTask) {
+        $lines += "`$act = New-ScheduledTaskAction -Execute '$exe' -Argument '--background' -WorkingDirectory '$dir'"
+        $lines += "`$trg = New-ScheduledTaskTrigger -AtLogOn -User '$userSid'"
+        $lines += "`$pri = New-ScheduledTaskPrincipal -UserId '$userSid' -LogonType Interactive -RunLevel Highest"
+        $lines += "`$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -StartWhenAvailable"
+        $lines += "Register-ScheduledTask -TaskName 'RemoDroid' -Action `$act -Trigger `$trg -Principal `$pri -Settings `$set -Force | Out-Null"
+    } elseif ($removeTask) {
+        $lines += "Unregister-ScheduledTask -TaskName 'RemoDroid' -Confirm:`$false -ErrorAction SilentlyContinue"
+    }
     if ($lines.Count) {
         $what = @()
         if (-not $copied -and $src) { $what += "install in $dir" }
         if ($wantSvc) { $what += $(if ($svc) { 'update the RemoDroidInput service' } else { 'install the RemoDroidInput service' }) }
         if ($wantRule) { $what += 'allow RemoDroid through Windows Firewall' }
+        if ($wantTask) { $what += 'enable elevated start at login' }
+        elseif ($removeTask) { $what += 'remove start at login task' }
         Say "As administrator: $($what -join ', ') (Windows asks)"
         $ps1 = Join-Path $tmp 'admin.ps1'
         Set-Content -Path $ps1 -Encoding UTF8 -Value (@('$ErrorActionPreference = ''Continue''') + $lines)
@@ -169,21 +195,11 @@ try {
     }
 
     # ---------------- start at login, and start ----------------
-    $prefKey = 'HKCU:\Software\RemoDroid'
-    $prefProps = Get-ItemProperty -Path $prefKey -Name StartAtLogin -ErrorAction SilentlyContinue
-    $pref = if ($null -ne $prefProps -and $null -ne $prefProps.StartAtLogin) { [int]$prefProps.StartAtLogin } else { $null }
-    $cmd = "`"$exe`" --background"
-    if ($pref -eq 0) {
-        if ($runValue) { Remove-ItemProperty -Path $runKey -Name RemoDroid -ErrorAction SilentlyContinue }
-    } elseif ($pref -eq 1 -or $fresh -or $runValue) {
-        if (-not (Test-Path $runKey)) { New-Item -Path $runKey -Force | Out-Null }
-        if ($runValue -ne $cmd) { Set-ItemProperty -Path $runKey -Name RemoDroid -Value $cmd; Say 'Starts at login' }
+    if ($runValue) { Remove-ItemProperty -Path $runKey -Name RemoDroid -ErrorAction SilentlyContinue }
+    if ($wantTask) {
         if (-not (Test-Path $prefKey)) { New-Item -Path $prefKey -Force | Out-Null }
         Set-ItemProperty -Path $prefKey -Name StartAtLogin -Value 1 -Type DWord
-        $approved = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run' -Name RemoDroid -ErrorAction SilentlyContinue).RemoDroid
-        if ($approved -and $approved.Length -gt 0 -and (($approved[0] -band 1) -eq 1)) {
-            Warn 'Start at login is switched off in Windows Startup apps; enable it there or in the RemoDroid tray menu.'
-        }
+        Say 'Starts at login (administrator)'
     }
     $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\RemoDroid.lnk'
     if ($fresh -or -not (Test-Path $lnk)) {   # in Start, as an installer would

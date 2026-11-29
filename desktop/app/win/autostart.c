@@ -1,13 +1,20 @@
-/* Start RemoDroid at Windows sign-in (autostart.h). */
+/* Start RemoDroid at Windows sign-in (autostart.h).
+ *
+ * RemoDroid.exe requests administrator privileges (app.manifest: requireAdministrator) so
+ * SendInput reaches elevated windows. Windows skips HKCU\...\Run entries that require elevation,
+ * so Start at login uses an elevated Task Scheduler logon task (\RemoDroid, RunLevel=HighestAvailable),
+ * which launches RemoDroid automatically at sign-in with admin rights and no UAC prompt. */
 #ifndef UNICODE
 #define UNICODE
 #endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <sddl.h>
 #endif
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wctype.h>
 
@@ -125,7 +132,7 @@ int rd_autostart_problem(const rd_autostart_t *st, wchar_t *buf, size_t cap)
         return 0;
     if (st->blocked) {
         if (buf && cap > 0)
-            swprintf(buf, cap, L"switched off in Windows Startup apps");
+            swprintf(buf, cap, L"disabled in Windows Task Scheduler");
         return 1;
     }
     if (!st->current && st->target_missing) {
@@ -146,11 +153,11 @@ int rd_autostart_problem(const rd_autostart_t *st, wchar_t *buf, size_t cap)
     return 0;
 }
 
-/* ---------------- Windows registry implementation ---------------- */
+/* ---------------- Windows Task Scheduler implementation ---------------- */
 #ifdef _WIN32
 
+static const wchar_t TASK_NAME[] = L"RemoDroid";
 static const wchar_t RUN_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t APPROVED_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 static const wchar_t PREF_KEY[] = L"Software\\RemoDroid";
 static const wchar_t VALUE_NAME[] = L"RemoDroid";
 static const wchar_t PREF_VALUE[] = L"StartAtLogin";
@@ -191,92 +198,200 @@ static int this_exe(wchar_t *out, size_t cap)
     return 0;
 }
 
-int rd_autostart_get(rd_autostart_t *out, wchar_t *err, size_t err_cap)
+static int current_user_sid(wchar_t *out, size_t cap)
 {
-    memset(out, 0, sizeof *out);
-    if (err && err_cap > 0)
-        err[0] = 0;
-
-    wchar_t exe[RD_AUTOSTART_PATH_MAX];
-    if (this_exe(exe, RD_AUTOSTART_PATH_MAX) < 0) {
-        if (err && err_cap > 0)
-            swprintf(err, err_cap, L"could not determine the RemoDroid executable path");
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+        return -1;
+    DWORD need = 0;
+    GetTokenInformation(tok, TokenUser, NULL, 0, &need);
+    if (!need) {
+        CloseHandle(tok);
         return -1;
     }
-
-    HKEY k = NULL;
-    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_QUERY_VALUE, &k);
-    if (rc == ERROR_FILE_NOT_FOUND)
-        return 0;
-    if (rc != ERROR_SUCCESS) {
-        wchar_t detail[256];
-        fmt_winerr((DWORD)rc, detail, 256);
-        if (err && err_cap > 0)
-            swprintf(err, err_cap, L"read HKCU\\%ls: %ls", RUN_KEY, detail);
-        return -1;
-    }
-
-    wchar_t cmd[RD_AUTOSTART_PATH_MAX + 64];
-    DWORD type = 0, cb = (DWORD)(sizeof cmd - sizeof(wchar_t));
-    rc = RegQueryValueExW(k, VALUE_NAME, NULL, &type, (LPBYTE)cmd, &cb);
-    RegCloseKey(k);
-    if (rc == ERROR_FILE_NOT_FOUND)
-        return 0;
-    if (rc != ERROR_SUCCESS) {
-        wchar_t detail[256];
-        fmt_winerr((DWORD)rc, detail, 256);
-        if (err && err_cap > 0)
-            swprintf(err, err_cap, L"read HKCU\\%ls\\%ls: %ls", RUN_KEY, VALUE_NAME, detail);
-        return -1;
-    }
-    if (type != REG_SZ && type != REG_EXPAND_SZ) {
-        if (err && err_cap > 0)
-            swprintf(err, err_cap, L"HKCU\\%ls\\%ls has unexpected type %lu", RUN_KEY, VALUE_NAME,
-                     (unsigned long)type);
-        return -1;
-    }
-    cmd[cb / sizeof(wchar_t)] = 0;
-
-    out->registered = 1;
-    rd_autostart_cmd_exe(cmd, out->target, RD_AUTOSTART_PATH_MAX);
-    out->current = rd_autostart_same_path(out->target, exe);
-    if (!out->current && out->target[0]) {
-        DWORD attr = GetFileAttributesW(out->target);
-        if (attr == INVALID_FILE_ATTRIBUTES) {
-            DWORD e = GetLastError();
-            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
-                out->target_missing = 1;
+    TOKEN_USER *tu = malloc(need);
+    int ok = 0;
+    if (tu && GetTokenInformation(tok, TokenUser, tu, need, &need)) {
+        LPWSTR sid = NULL;
+        if (ConvertSidToStringSidW(tu->User.Sid, &sid) && sid) {
+            copy_n(out, cap, sid, wcslen(sid));
+            LocalFree(sid);
+            ok = 1;
         }
     }
-
-    HKEY a = NULL;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, APPROVED_KEY, 0, KEY_QUERY_VALUE, &a) == ERROR_SUCCESS) {
-        unsigned char raw[64];
-        DWORD atype = 0, acb = sizeof raw;
-        if (RegQueryValueExW(a, VALUE_NAME, NULL, &atype, raw, &acb) == ERROR_SUCCESS && atype == REG_BINARY)
-            out->blocked = rd_autostart_approval_disabled(raw, acb);
-        RegCloseKey(a);
-    }
-    return 0;
+    free(tu);
+    CloseHandle(tok);
+    return ok ? 0 : -1;
 }
 
-static LONG clear_approval_off(void)
+/* Runs schtasks.exe hidden; captures stdout (optional) and returns exit code (or -1 on launch failure). */
+static int run_schtasks(const wchar_t *args, unsigned char **out_buf, size_t *out_len)
 {
-    HKEY a = NULL;
-    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, APPROVED_KEY, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &a);
-    if (rc == ERROR_FILE_NOT_FOUND)
-        return ERROR_SUCCESS;
-    if (rc != ERROR_SUCCESS)
-        return rc;
-    unsigned char raw[64];
-    DWORD atype = 0, acb = sizeof raw;
-    LONG qrc = RegQueryValueExW(a, VALUE_NAME, NULL, &atype, raw, &acb);
-    if (qrc == ERROR_SUCCESS && atype == REG_BINARY && rd_autostart_approval_disabled(raw, acb))
-        rc = RegDeleteValueW(a, VALUE_NAME);
-    else
-        rc = ERROR_SUCCESS;
-    RegCloseKey(a);
-    return rc == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : rc;
+    if (out_buf)
+        *out_buf = NULL;
+    if (out_len)
+        *out_len = 0;
+
+    HANDLE rd = NULL, wr = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    if (out_buf && !CreatePipe(&rd, &wr, &sa, 0))
+        return -1;
+    if (rd)
+        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    wchar_t cmd[RD_AUTOSTART_PATH_MAX + 256];
+    swprintf(cmd, RD_AUTOSTART_PATH_MAX + 256, L"schtasks.exe %ls", args);
+
+    STARTUPINFOW si = { .cb = sizeof si, .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE };
+    if (wr) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdOutput = wr;
+        si.hStdError = wr;
+    }
+    PROCESS_INFORMATION pi = { 0 };
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, wr != NULL, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (wr)
+        CloseHandle(wr);
+    if (!ok) {
+        if (rd)
+            CloseHandle(rd);
+        return -1;
+    }
+
+    if (rd) {
+        size_t cap = 4096, len = 0;
+        unsigned char *buf = malloc(cap);
+        for (;;) {
+            if (len + 1024 > cap) {
+                cap *= 2;
+                unsigned char *nb = realloc(buf, cap);
+                if (!nb)
+                    break;
+                buf = nb;
+            }
+            DWORD got = 0;
+            if (!ReadFile(rd, buf + len, (DWORD)(cap - len - 2), &got, NULL) || got == 0)
+                break;
+            len += got;
+        }
+        CloseHandle(rd);
+        if (buf) {
+            buf[len] = 0;
+            buf[len + 1] = 0;
+        }
+        *out_buf = buf;
+        if (out_len)
+            *out_len = len;
+    }
+
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)code;
+}
+
+static wchar_t *decode_xml_output(const unsigned char *raw, size_t len)
+{
+    if (!raw || len == 0)
+        return NULL;
+    if ((len >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) || (len >= 4 && raw[1] == 0 && raw[3] == 0)) {
+        size_t off = (raw[0] == 0xFF && raw[1] == 0xFE) ? 2 : 0;
+        size_t wn = (len - off) / 2;
+        wchar_t *w = malloc((wn + 1) * sizeof(wchar_t));
+        if (!w)
+            return NULL;
+        memcpy(w, raw + off, wn * sizeof(wchar_t));
+        w[wn] = 0;
+        return w;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)raw, (int)len, NULL, 0);
+    UINT cp = CP_UTF8;
+    if (n <= 0) {
+        cp = CP_ACP;
+        n = MultiByteToWideChar(cp, 0, (const char *)raw, (int)len, NULL, 0);
+    }
+    if (n <= 0)
+        return NULL;
+    wchar_t *w = malloc(((size_t)n + 1) * sizeof(wchar_t));
+    if (!w)
+        return NULL;
+    MultiByteToWideChar(cp, 0, (const char *)raw, (int)len, w, n);
+    w[n] = 0;
+    return w;
+}
+
+static void xml_unescape(const wchar_t *in, size_t len, wchar_t *out, size_t cap)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 1 < cap;) {
+        if (in[i] == L'&') {
+            if (i + 5 <= len && wcsncmp(in + i, L"&amp;", 5) == 0) {
+                out[o++] = L'&';
+                i += 5;
+                continue;
+            }
+            if (i + 4 <= len && wcsncmp(in + i, L"&lt;", 4) == 0) {
+                out[o++] = L'<';
+                i += 4;
+                continue;
+            }
+            if (i + 4 <= len && wcsncmp(in + i, L"&gt;", 4) == 0) {
+                out[o++] = L'>';
+                i += 4;
+                continue;
+            }
+            if (i + 6 <= len && wcsncmp(in + i, L"&quot;", 6) == 0) {
+                out[o++] = L'"';
+                i += 6;
+                continue;
+            }
+            if (i + 6 <= len && wcsncmp(in + i, L"&apos;", 6) == 0) {
+                out[o++] = L'\'';
+                i += 6;
+                continue;
+            }
+        }
+        out[o++] = in[i++];
+    }
+    out[o] = 0;
+}
+
+static void xml_escape(const wchar_t *in, wchar_t *out, size_t cap)
+{
+    size_t o = 0;
+    for (; *in && o + 8 < cap; in++) {
+        switch (*in) {
+        case L'&': wcscpy(out + o, L"&amp;"); o += 5; break;
+        case L'<': wcscpy(out + o, L"&lt;"); o += 4; break;
+        case L'>': wcscpy(out + o, L"&gt;"); o += 4; break;
+        case L'"': wcscpy(out + o, L"&quot;"); o += 6; break;
+        default: out[o++] = *in; break;
+        }
+    }
+    out[o] = 0;
+}
+
+static int tag_has_false(const wchar_t *xml, const wchar_t *open_tag, const wchar_t *close_tag)
+{
+    const wchar_t *s = wcsstr(xml, open_tag);
+    if (!s)
+        return 0;
+    const wchar_t *e = wcsstr(s, close_tag);
+    if (!e)
+        return 0;
+    const wchar_t *f = wcsstr(s, L"<Enabled>false</Enabled>");
+    return f != NULL && f < e;
+}
+
+static void delete_legacy_run(void)
+{
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegDeleteValueW(k, VALUE_NAME);
+        RegCloseKey(k);
+    }
 }
 
 static LONG record_preference(int on)
@@ -291,6 +406,59 @@ static LONG record_preference(int on)
     return rc;
 }
 
+int rd_autostart_get(rd_autostart_t *out, wchar_t *err, size_t err_cap)
+{
+    memset(out, 0, sizeof *out);
+    if (err && err_cap > 0)
+        err[0] = 0;
+
+    wchar_t exe[RD_AUTOSTART_PATH_MAX];
+    if (this_exe(exe, RD_AUTOSTART_PATH_MAX) < 0) {
+        if (err && err_cap > 0)
+            swprintf(err, err_cap, L"could not determine the RemoDroid executable path");
+        return -1;
+    }
+
+    unsigned char *raw = NULL;
+    size_t raw_len = 0;
+    int rc = run_schtasks(L"/Query /TN \"RemoDroid\" /XML", &raw, &raw_len);
+    if (rc != 0) {
+        free(raw);
+        return 0; /* not registered */
+    }
+    wchar_t *xml = decode_xml_output(raw, raw_len);
+    free(raw);
+    if (!xml) {
+        if (err && err_cap > 0)
+            swprintf(err, err_cap, L"could not read the RemoDroid scheduled task");
+        return -1;
+    }
+
+    out->registered = 1;
+    const wchar_t *cs = wcsstr(xml, L"<Command>");
+    const wchar_t *ce = cs ? wcsstr(cs, L"</Command>") : NULL;
+    if (cs && ce) {
+        wchar_t cmd[RD_AUTOSTART_PATH_MAX];
+        xml_unescape(cs + 9, (size_t)(ce - (cs + 9)), cmd, RD_AUTOSTART_PATH_MAX);
+        rd_autostart_cmd_exe(cmd, out->target, RD_AUTOSTART_PATH_MAX);
+    }
+    out->current = rd_autostart_same_path(out->target, exe);
+    if (!out->current && out->target[0]) {
+        DWORD attr = GetFileAttributesW(out->target);
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
+                out->target_missing = 1;
+        }
+    }
+    if (tag_has_false(xml, L"<Settings>", L"</Settings>") ||
+        tag_has_false(xml, L"<LogonTrigger>", L"</LogonTrigger>")) {
+        out->blocked = 1;
+    }
+    free(xml);
+    return 0;
+}
+
 int rd_autostart_set(int on, wchar_t *err, size_t err_cap)
 {
     if (err && err_cap > 0)
@@ -303,44 +471,107 @@ int rd_autostart_set(int on, wchar_t *err, size_t err_cap)
         return -1;
     }
 
-    HKEY k = NULL;
-    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL);
-    if (rc != ERROR_SUCCESS) {
-        wchar_t detail[256];
-        fmt_winerr((DWORD)rc, detail, 256);
-        if (err && err_cap > 0)
-            swprintf(err, err_cap, L"open HKCU\\%ls for writing: %ls", RUN_KEY, detail);
-        return -1;
-    }
+    delete_legacy_run();
 
     if (on) {
-        wchar_t cmd[RD_AUTOSTART_PATH_MAX + 32];
-        swprintf(cmd, RD_AUTOSTART_PATH_MAX + 32, L"\"%ls\" --background", exe);
-        rc = RegSetValueExW(k, VALUE_NAME, 0, REG_SZ, (const BYTE *)cmd,
-                            (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
-    } else {
-        rc = RegDeleteValueW(k, VALUE_NAME);
-        if (rc == ERROR_FILE_NOT_FOUND)
-            rc = ERROR_SUCCESS;
-    }
-    RegCloseKey(k);
-    if (rc != ERROR_SUCCESS) {
-        wchar_t detail[256];
-        fmt_winerr((DWORD)rc, detail, 256);
-        if (err && err_cap > 0)
-            swprintf(err, err_cap, L"write HKCU\\%ls\\%ls: %ls", RUN_KEY, VALUE_NAME, detail);
-        return -1;
-    }
-
-    if (on) {
-        rc = clear_approval_off();
-        if (rc != ERROR_SUCCESS) {
-            wchar_t detail[256];
-            fmt_winerr((DWORD)rc, detail, 256);
+        wchar_t sid[128];
+        if (current_user_sid(sid, 128) < 0) {
             if (err && err_cap > 0)
-                swprintf(err, err_cap, L"re-enable RemoDroid in Windows Startup apps: %ls", detail);
+                swprintf(err, err_cap, L"could not determine the current Windows user");
             return -1;
         }
+        wchar_t dir[RD_AUTOSTART_PATH_MAX];
+        copy_n(dir, RD_AUTOSTART_PATH_MAX, exe, wcslen(exe));
+        wchar_t *slash = wcsrchr(dir, L'\\');
+        if (slash)
+            *slash = 0;
+
+        wchar_t exe_x[RD_AUTOSTART_PATH_MAX * 2], dir_x[RD_AUTOSTART_PATH_MAX * 2];
+        xml_escape(exe, exe_x, RD_AUTOSTART_PATH_MAX * 2);
+        xml_escape(dir, dir_x, RD_AUTOSTART_PATH_MAX * 2);
+
+        wchar_t tdir[MAX_PATH], tfile[MAX_PATH];
+        if (!GetTempPathW(MAX_PATH, tdir) || !GetTempFileNameW(tdir, L"rdt", 0, tfile)) {
+            wchar_t detail[256];
+            fmt_winerr(GetLastError(), detail, 256);
+            if (err && err_cap > 0)
+                swprintf(err, err_cap, L"create temporary task file: %ls", detail);
+            return -1;
+        }
+
+        wchar_t *xml = malloc(8192 * sizeof(wchar_t));
+        if (!xml) {
+            DeleteFileW(tfile);
+            return -1;
+        }
+        swprintf(xml, 8192,
+                 L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+                 L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+                 L"  <Triggers>\r\n"
+                 L"    <LogonTrigger>\r\n"
+                 L"      <Enabled>true</Enabled>\r\n"
+                 L"      <UserId>%ls</UserId>\r\n"
+                 L"    </LogonTrigger>\r\n"
+                 L"  </Triggers>\r\n"
+                 L"  <Principals>\r\n"
+                 L"    <Principal id=\"Author\">\r\n"
+                 L"      <UserId>%ls</UserId>\r\n"
+                 L"      <LogonType>InteractiveToken</LogonType>\r\n"
+                 L"      <RunLevel>HighestAvailable</RunLevel>\r\n"
+                 L"    </Principal>\r\n"
+                 L"  </Principals>\r\n"
+                 L"  <Settings>\r\n"
+                 L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+                 L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+                 L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+                 L"    <AllowHardTerminate>false</AllowHardTerminate>\r\n"
+                 L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n"
+                 L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n"
+                 L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n"
+                 L"    <Enabled>true</Enabled>\r\n"
+                 L"    <Hidden>false</Hidden>\r\n"
+                 L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
+                 L"  </Settings>\r\n"
+                 L"  <Actions Context=\"Author\">\r\n"
+                 L"    <Exec>\r\n"
+                 L"      <Command>%ls</Command>\r\n"
+                 L"      <Arguments>--background</Arguments>\r\n"
+                 L"      <WorkingDirectory>%ls</WorkingDirectory>\r\n"
+                 L"    </Exec>\r\n"
+                 L"  </Actions>\r\n"
+                 L"</Task>\r\n",
+                 sid, sid, exe_x, dir_x);
+
+        HANDLE f = CreateFileW(tfile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f == INVALID_HANDLE_VALUE) {
+            wchar_t detail[256];
+            fmt_winerr(GetLastError(), detail, 256);
+            free(xml);
+            DeleteFileW(tfile);
+            if (err && err_cap > 0)
+                swprintf(err, err_cap, L"write task XML: %ls", detail);
+            return -1;
+        }
+        const wchar_t bom = 0xFEFF;
+        DWORD w = 0;
+        WriteFile(f, &bom, sizeof bom, &w, NULL);
+        WriteFile(f, xml, (DWORD)(wcslen(xml) * sizeof(wchar_t)), &w, NULL);
+        CloseHandle(f);
+        free(xml);
+
+        wchar_t args[MAX_PATH + 64];
+        swprintf(args, MAX_PATH + 64, L"/Create /TN \"%ls\" /XML \"%ls\" /F", TASK_NAME, tfile);
+        int rc = run_schtasks(args, NULL, NULL);
+        DeleteFileW(tfile);
+        if (rc != 0) {
+            if (err && err_cap > 0)
+                swprintf(err, err_cap, L"schtasks /Create failed (exit code %d)", rc);
+            return -1;
+        }
+    } else {
+        wchar_t args[128];
+        swprintf(args, 128, L"/Delete /TN \"%ls\" /F", TASK_NAME);
+        run_schtasks(args, NULL, NULL);
     }
 
     LONG pref_rc = record_preference(on);

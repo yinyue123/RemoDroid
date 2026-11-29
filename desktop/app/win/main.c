@@ -1179,6 +1179,10 @@ static LRESULT CALLBACK ft_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                         (HMENU)(INT_PTR)IDC_FTCLEAR, g_inst, NULL);
         DragAcceptFiles(h, TRUE);
         DragAcceptFiles(g_ft_list, TRUE);
+        ChangeWindowMessageFilterEx(h, WM_DROPFILES, MSGFLT_ALLOW, NULL);
+        ChangeWindowMessageFilterEx(h, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, NULL);
+        ChangeWindowMessageFilterEx(g_ft_list, WM_DROPFILES, MSGFLT_ALLOW, NULL);
+        ChangeWindowMessageFilterEx(g_ft_list, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, NULL);
         ft_fonts();
         return 0;
     case WM_SIZE: ft_bar_layout(h); return 0;
@@ -1280,6 +1284,8 @@ static LRESULT CALLBACK win_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             SetDlgItemTextW(h, IDC_NAME, host);
         SendDlgItemMessageW(h, IDC_LINE, EM_SETCUEBANNER, TRUE, (LPARAM)L"remodroid enroll --panel https://… --code XXXX-XXXX");
         DragAcceptFiles(h, TRUE);
+        ChangeWindowMessageFilterEx(h, WM_DROPFILES, MSGFLT_ALLOW, NULL);
+        ChangeWindowMessageFilterEx(h, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, NULL);
         set_fonts();
         layout();
         return 0;
