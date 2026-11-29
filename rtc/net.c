@@ -40,6 +40,7 @@ struct net {
     rd_buf_t in, out;
     nsock_t *socks;
     uint8_t used[256];
+    char iface[64];   /* "" = system default; otherwise pin direct UDP sockets & candidates */
 };
 
 /* ---------------- tunnel connection ---------------- */
@@ -290,6 +291,11 @@ net_t *net_new(struct ev_loop *loop, const char *listen_spec, int direct, net_cb
 }
 
 void net_set_direct(net_t *n, int direct) { n->direct = n->embed || direct; }
+void net_set_iface(net_t *n, const char *iface)
+{
+    snprintf(n->iface, sizeof n->iface, "%s", iface ? iface : "");
+    LOGI("net: interface = %s", n->iface[0] ? n->iface : "(default)");
+}
 int net_link_up(const net_t *n) { return n->embed || n->cfd >= 0; }
 size_t net_backlog(const net_t *n) { return rd_buf_avail(&n->out); }
 
@@ -355,6 +361,188 @@ static void report_addr(nsock_t *s, const struct sockaddr *sa, int port)
         s->n->cb.on_bound(s->n->ud, s, &a);
 }
 
+#ifdef _WIN32
+static int win_adapter_matches(const IP_ADAPTER_ADDRESSES *a, const char *iface)
+{
+    if (!iface || !*iface)
+        return 1;
+    if (a->AdapterName && _stricmp(a->AdapterName, iface) == 0)
+        return 1;
+    if (a->FriendlyName) {
+        char fn[128];
+        int n = WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, fn, (int)sizeof fn, NULL, NULL);
+        if (n > 0 && _stricmp(fn, iface) == 0)
+            return 1;
+    }
+    return 0;
+}
+#endif
+
+static int sa_to_ip(const struct sockaddr *sa, char *buf, size_t cap)
+{
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *x = (const struct sockaddr_in *)sa;
+        return inet_ntop(AF_INET, &x->sin_addr, buf, (socklen_t)cap) != NULL;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *x = (const struct sockaddr_in6 *)sa;
+        if (IN6_IS_ADDR_LINKLOCAL(&x->sin6_addr))
+            return 0;
+        return inet_ntop(AF_INET6, &x->sin6_addr, buf, (socklen_t)cap) != NULL;
+    }
+    return 0;
+}
+
+static void add_listed_if(net_if_t *out, int *cnt, int max, const char *name, const struct sockaddr *sa)
+{
+    char ip[64];
+    if (!name || !*name || !sa || !sa_to_ip(sa, ip, sizeof ip))
+        return;
+    int is_v4 = sa->sa_family == AF_INET;
+    for (int i = 0; i < *cnt; i++) {
+        if (strcmp(out[i].name, name) == 0) {
+            /* Prefer an IPv4 address for display if we only stored IPv6 so far. */
+            if (is_v4 && strchr(out[i].addr, ':') != NULL) {
+                snprintf(out[i].addr, sizeof out[i].addr, "%s", ip);
+                snprintf(out[i].label, sizeof out[i].label, "%s (%s)", out[i].name, ip);
+            }
+            return;
+        }
+    }
+    if (*cnt >= max)
+        return;
+    net_if_t *it = &out[(*cnt)++];
+    memset(it, 0, sizeof *it);
+    snprintf(it->name, sizeof it->name, "%s", name);
+    snprintf(it->addr, sizeof it->addr, "%s", ip);
+    snprintf(it->label, sizeof it->label, "%s (%s)", it->name, ip);
+}
+
+int net_list_ifs(net_if_t *out, int max)
+{
+    if (!out || max <= 0)
+        return 0;
+    int cnt = 0;
+#ifdef _WIN32
+    ULONG len = 16384;
+    IP_ADAPTER_ADDRESSES *aa = NULL;
+    for (int tries = 0; tries < 3; tries++) {
+        aa = malloc(len);
+        ULONG r = GetAdaptersAddresses(AF_UNSPEC,
+                                       GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL,
+                                       aa, &len);
+        if (r == NO_ERROR)
+            break;
+        free(aa);
+        aa = NULL;
+        if (r != ERROR_BUFFER_OVERFLOW)
+            return 0;
+    }
+    for (IP_ADAPTER_ADDRESSES *i = aa; i; i = i->Next) {
+        if (i->OperStatus != IfOperStatusUp || i->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+            continue;
+        char name[64] = "";
+        if (i->FriendlyName)
+            WideCharToMultiByte(CP_UTF8, 0, i->FriendlyName, -1, name, (int)sizeof name, NULL, NULL);
+        if (!name[0] && i->AdapterName)
+            snprintf(name, sizeof name, "%s", i->AdapterName);
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = i->FirstUnicastAddress; u; u = u->Next)
+            add_listed_if(out, &cnt, max, name, u->Address.lpSockaddr);
+    }
+    free(aa);
+#else
+    struct ifaddrs *ifs, *i;
+    if (getifaddrs(&ifs) < 0)
+        return 0;
+    for (i = ifs; i; i = i->ifa_next)
+        if (i->ifa_addr && !(i->ifa_flags & IFF_LOOPBACK) && (i->ifa_flags & IFF_UP))
+            add_listed_if(out, &cnt, max, i->ifa_name, i->ifa_addr);
+    freeifaddrs(ifs);
+#endif
+    return cnt;
+}
+
+/* Pins a direct UDP socket to iface and fills bind_sa with its local address.
+ * Returns 1 if bound to iface, 0 if iface was not found / had no address of family af. */
+static int bind_udp_iface(int fd, int af, const char *iface, struct sockaddr_storage *bind_sa)
+{
+    memset(bind_sa, 0, sizeof *bind_sa);
+    int found = 0;
+#ifdef _WIN32
+    ULONG len = 16384;
+    IP_ADAPTER_ADDRESSES *aa = NULL;
+    for (int tries = 0; tries < 3; tries++) {
+        aa = malloc(len);
+        ULONG r = GetAdaptersAddresses((ULONG)af,
+                                       GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL,
+                                       aa, &len);
+        if (r == NO_ERROR)
+            break;
+        free(aa);
+        aa = NULL;
+        if (r != ERROR_BUFFER_OVERFLOW)
+            return 0;
+    }
+    for (IP_ADAPTER_ADDRESSES *i = aa; i && !found; i = i->Next) {
+        if (i->OperStatus != IfOperStatusUp || i->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+            continue;
+        if (!win_adapter_matches(i, iface))
+            continue;
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = i->FirstUnicastAddress; u; u = u->Next) {
+            struct sockaddr *sa = u->Address.lpSockaddr;
+            if (!sa || sa->sa_family != af)
+                continue;
+            if (af == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6 *)sa)->sin6_addr))
+                continue;
+            memcpy(bind_sa, sa, af == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6));
+            if (af == AF_INET) {
+                DWORD idx = htonl(i->IfIndex);
+                if (setsockopt(fd, IPPROTO_IP, IP_UNICAST_IF, (const char *)&idx, sizeof idx) < 0)
+                    LOGW("net: IP_UNICAST_IF %s: %s", iface, rd_sock_strerror(rd_sock_error()));
+            } else {
+                DWORD idx = i->Ipv6IfIndex;
+                if (setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_IF, (const char *)&idx, sizeof idx) < 0)
+                    LOGW("net: IPV6_UNICAST_IF %s: %s", iface, rd_sock_strerror(rd_sock_error()));
+            }
+            found = 1;
+            break;
+        }
+    }
+    free(aa);
+#else
+    struct ifaddrs *ifs, *i;
+    if (getifaddrs(&ifs) < 0)
+        return 0;
+    for (i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_addr || (i->ifa_flags & IFF_LOOPBACK) || !(i->ifa_flags & IFF_UP))
+            continue;
+        if (strcmp(i->ifa_name, iface) != 0 || i->ifa_addr->sa_family != af)
+            continue;
+        if (af == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6 *)i->ifa_addr)->sin6_addr))
+            continue;
+        memcpy(bind_sa, i->ifa_addr, af == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6));
+        found = 1;
+        break;
+    }
+    freeifaddrs(ifs);
+    if (found) {
+#if defined(__APPLE__)
+        unsigned int idx = if_nametoindex(iface);
+        if (idx > 0) {
+            int r = af == AF_INET ? setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof idx)
+                                  : setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, sizeof idx);
+            if (r < 0)
+                LOGW("net: IP_BOUND_IF %s: %s", iface, strerror(errno));
+        }
+#elif defined(__linux__) && defined(SO_BINDTODEVICE)
+        if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, iface, (socklen_t)strlen(iface) + 1) < 0)
+            LOGW("net: SO_BINDTODEVICE %s: %s (binding source IP only)", iface, strerror(errno));
+#endif
+    }
+#endif
+    return found;
+}
+
 static void report_local_addrs(nsock_t *s)
 {
     struct sockaddr_storage me;
@@ -363,6 +551,8 @@ static void report_local_addrs(nsock_t *s)
         return;
     int port = me.ss_family == AF_INET ? ntohs(((struct sockaddr_in *)&me)->sin_port)
                                        : ntohs(((struct sockaddr_in6 *)&me)->sin6_port);
+    const char *want = s->n->iface[0] ? s->n->iface : NULL;
+    int reported = 0;
 #ifdef _WIN32
     ULONG len = 16384;
     IP_ADAPTER_ADDRESSES *aa = NULL;
@@ -377,20 +567,35 @@ static void report_local_addrs(nsock_t *s)
         if (r != ERROR_BUFFER_OVERFLOW)
             return;
     }
-    for (IP_ADAPTER_ADDRESSES *i = aa; i; i = i->Next) {
-        if (i->OperStatus != IfOperStatusUp || i->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
-            continue;
-        for (IP_ADAPTER_UNICAST_ADDRESS *u = i->FirstUnicastAddress; u; u = u->Next)
-            report_addr(s, u->Address.lpSockaddr, port);
+    for (int pass = 0; pass < (want ? 2 : 1) && !reported; pass++) {
+        for (IP_ADAPTER_ADDRESSES *i = aa; i; i = i->Next) {
+            if (i->OperStatus != IfOperStatusUp || i->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+                continue;
+            if (pass == 0 && want && !win_adapter_matches(i, want))
+                continue;
+            for (IP_ADAPTER_UNICAST_ADDRESS *u = i->FirstUnicastAddress; u; u = u->Next) {
+                report_addr(s, u->Address.lpSockaddr, port);
+                reported = 1;
+            }
+        }
     }
     free(aa);
 #else
     struct ifaddrs *ifs, *i;
     if (getifaddrs(&ifs) < 0)
         return;
-    for (i = ifs; i; i = i->ifa_next)
-        if (i->ifa_addr && !(i->ifa_flags & IFF_LOOPBACK) && (i->ifa_flags & IFF_UP))
+    for (int pass = 0; pass < (want ? 2 : 1) && !reported; pass++) {
+        for (i = ifs; i; i = i->ifa_next) {
+            if (!i->ifa_addr || (i->ifa_flags & IFF_LOOPBACK) || !(i->ifa_flags & IFF_UP))
+                continue;
+            if (pass == 0 && want && strcmp(i->ifa_name, want) != 0)
+                continue;
+            if (i->ifa_addr->sa_family != s->af)
+                continue;
             report_addr(s, i->ifa_addr, port);
+            reported = 1;
+        }
+    }
     freeifaddrs(ifs);
 #endif
 }
@@ -435,7 +640,25 @@ nsock_t *net_udp_open(net_t *n, int af)
     struct sockaddr_storage any;
     memset(&any, 0, sizeof any);
     any.ss_family = af;
-    bind(s->fd, (struct sockaddr *)&any, af == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6));
+    socklen_t al = af == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+    if (n->iface[0]) {
+        struct sockaddr_storage bound;
+        if (bind_udp_iface(s->fd, af, n->iface, &bound)) {
+            if (bind(s->fd, (struct sockaddr *)&bound, al) == 0) {
+                char ip[64] = "";
+                sa_to_ip((struct sockaddr *)&bound, ip, sizeof ip);
+                LOGI("net: UDP bound to %s (%s)", n->iface, ip);
+            } else {
+                LOGW("net: bind(%s): %s; falling back to default", n->iface, rd_sock_strerror(rd_sock_error()));
+                bind(s->fd, (struct sockaddr *)&any, al);
+            }
+        } else {
+            LOGW("net: interface %s not available; falling back to default", n->iface);
+            bind(s->fd, (struct sockaddr *)&any, al);
+        }
+    } else {
+        bind(s->fd, (struct sockaddr *)&any, al);
+    }
     s->next = n->socks;
     n->socks = s;
     return s;

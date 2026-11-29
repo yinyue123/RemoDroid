@@ -34,7 +34,14 @@ typedef struct {
     long long since_ms;  /* session start (Unix ms), when RD_IN_SESSION */
     char problem[200];   /* "Screen Recording permission is off", "cannot resolve …", or "" */
     int view_only;
+    char iface[64];      /* pinned WebRTC network interface, or "" for system default */
 } rd_status_t;
+
+typedef struct {
+    char name[64];       /* interface identifier ("en0", "eth0", "Wi-Fi", …) */
+    char label[128];     /* display label ("en0 (192.168.1.10)") */
+    char addr[64];       /* primary IP address */
+} rd_netif_t;
 
 typedef struct {
     void (*on_status)(void *ud, const rd_status_t *s);
@@ -88,6 +95,8 @@ RD_AGENT_API unsigned rd_agent_received_seq(void);
 RD_AGENT_API void rd_agent_transfers_clear(void);
 /* Changes a [desktop] / [video] / [files] setting ("desktop.view_only", "true") and saves it. */
 RD_AGENT_API void rd_agent_set(const char *key, const char *value);
+/* Active non-loopback network interfaces, for the tray's Network interface submenu. */
+RD_AGENT_API int  rd_agent_netifs(rd_netif_t *out, int max);
 RD_AGENT_API void rd_agent_status(rd_status_t *out);
 /* The last log lines (up to 1000), newest last, one per line. Caller frees. */
 RD_AGENT_API char *rd_agent_log(int lines);

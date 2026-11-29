@@ -15,7 +15,7 @@
 #include "sni.h"
 #include "xfer.h"
 
-enum { M_STATUS = 1, M_VIEWER, M_DISCONNECT, M_VIEWONLY, M_OPEN, M_WINDOW, M_FILES, M_LOG, M_X11, M_LOGIN, M_QUIT };
+enum { M_STATUS = 1, M_VIEWER, M_DISCONNECT, M_VIEWONLY, M_OPEN, M_WINDOW, M_FILES, M_LOG, M_X11, M_NETIF, M_LOGIN, M_QUIT, M_IFACE_BASE = 100 };
 
 static struct {
     GtkApplication *app;
@@ -32,6 +32,8 @@ static struct {
     char *ft_live_text; /* rd_agent_transfers_active() as last shown */
     unsigned ft_seq, rx_seq;
     guint ft_timer;
+    char ifaces[32][64];
+    int nifaces;
 } U;
 
 static void show_log(void);
@@ -284,7 +286,7 @@ static void tray_refresh(void)
     char status[160], viewer[120];
     snprintf(status, sizeof status, "RemoDroid — %s", state_text());
     snprintf(viewer, sizeof viewer, "Viewer: %s", U.st.viewer[0] ? U.st.viewer : "someone");
-    sni_item_t items[14];
+    sni_item_t items[52];
     int n = 0;
     items[n++] = (sni_item_t){ M_STATUS, status, 0, 0, 0 };
     if (U.st.state == RD_IN_SESSION)
@@ -301,6 +303,24 @@ static void tray_refresh(void)
     if (wayland_session() && can_switch_x11())
         items[n++] = (sni_item_t){ M_X11, "Switch to X11…", 1, 0, 0 };
     items[n++] = (sni_item_t){ 0, NULL, 0, 0, 0 };
+    items[n++] = (sni_item_t){ M_NETIF, "Network interface", 1, 0, 0 };
+    rd_netif_t ifs[32];
+    int nif = rd_agent_netifs(ifs, 32);
+    U.nifaces = nif;
+    items[n++] = (sni_item_t){ M_IFACE_BASE, "Default", 1, 1, !U.st.iface[0], M_NETIF, 1 };
+    int found_cur = !U.st.iface[0];
+    for (int i = 0; i < nif && n < 49; i++) {
+        snprintf(U.ifaces[i], sizeof U.ifaces[i], "%s", ifs[i].name);
+        int on = U.st.iface[0] && strcmp(U.st.iface, ifs[i].name) == 0;
+        if (on)
+            found_cur = 1;
+        items[n++] = (sni_item_t){ M_IFACE_BASE + 1 + i, ifs[i].label, 1, 1, on, M_NETIF, 1 };
+    }
+    char offline_lbl[128];
+    if (!found_cur && n < 50) {
+        snprintf(offline_lbl, sizeof offline_lbl, "%s (offline)", U.st.iface);
+        items[n++] = (sni_item_t){ M_IFACE_BASE + 1 + nif, offline_lbl, 1, 1, 1, M_NETIF, 1 };
+    }
     items[n++] = (sni_item_t){ M_LOGIN, "Start at login", 1, 1, login_enabled() };
     items[n++] = (sni_item_t){ M_QUIT, "Quit RemoDroid", 1, 0, 0 };
     sni_set_menu(items, n);
@@ -308,6 +328,14 @@ static void tray_refresh(void)
 
 static void on_menu(int id)
 {
+    if (id == M_IFACE_BASE) {
+        rd_agent_set("desktop.interface", "");
+        return;
+    }
+    if (id > M_IFACE_BASE && id <= M_IFACE_BASE + U.nifaces) {
+        rd_agent_set("desktop.interface", U.ifaces[id - M_IFACE_BASE - 1]);
+        return;
+    }
     switch (id) {
     case M_DISCONNECT: rd_agent_end_session(); break;
     case M_VIEWONLY: rd_agent_set("desktop.view_only", U.st.view_only ? "false" : "true"); break;
@@ -1033,7 +1061,7 @@ static void on_confirm(void *ud, const char *viewer) { g_idle_add(confirm_idle, 
 static void on_startup(GApplication *a, gpointer ud)
 {
     g_application_hold(a); /* runs in the tray without a window */
-    sni_start((sni_cb_t){ show_window, on_menu });
+    sni_start((sni_cb_t){ show_window, on_menu, tray_refresh });
     U.st.state = RD_STOPPED;
     tray_refresh();
     rd_agent_cb_t cb = { on_status, on_confirm, on_notify };

@@ -21,10 +21,20 @@ typedef struct {
     void (*on_ctrl_out)(void *ud, const char *json, size_t n);                    /* "embed": CTRL to the embedder */
 } net_cb_t;
 
+typedef struct {
+    char name[64];   /* interface name ("en0", "eth0", "Wi-Fi", …) */
+    char label[128]; /* display label ("en0 (192.168.1.10)") */
+    char addr[64];   /* primary IP address */
+} net_if_t;
+
 /* listen: "abstract:NAME", "tcp:HOST:PORT", or "embed" (no tunnel: CTRL goes through
  * on_ctrl_out and net_ctrl_input, UDP is always direct). direct: 1 = Path B (own UDP). */
 net_t   *net_new(struct ev_loop *loop, const char *listen, int direct, net_cb_t cb, void *ud);
 void     net_set_direct(net_t *n, int direct); /* applies to sockets opened afterwards */
+/* Pin direct UDP sockets and host candidates to this interface (NULL / "" = system default). */
+void     net_set_iface(net_t *n, const char *iface);
+/* Enumerates active non-loopback interfaces with an IP address. Returns count written (<= max). */
+int      net_list_ifs(net_if_t *out, int max);
 int      net_link_up(const net_t *n);
 size_t   net_backlog(const net_t *n);          /* bytes queued towards the agent */
 int      net_ctrl_send(net_t *n, const char *json, size_t len);

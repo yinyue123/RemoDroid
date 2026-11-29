@@ -154,6 +154,7 @@ typedef struct {
     int nscreens;
     int screen;          /* index into screens of the captured one */
     int view_only, clip_sync, allow_shell, notify, lock_on_disc, audio;
+    char iface[64];      /* [desktop] interface: "" = default, else pin WebRTC UDP to this NIC */
 } desk_t;
 
 extern desk_t D;

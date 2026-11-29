@@ -53,7 +53,7 @@ static const char MENU_XML[] =
     "<signal name='ItemActivationRequested'><arg type='i'/><arg type='u'/></signal>"
     "</interface></node>";
 
-#define MAX_ITEMS 24
+#define MAX_ITEMS 64
 
 static struct {
     sni_cb_t cb;
@@ -111,6 +111,16 @@ static void item_call(GDBusConnection *c, const char *sender, const char *path, 
 
 /* ---------------- dbusmenu ---------------- */
 
+static int has_children(int id)
+{
+    if (id <= 0)
+        return 0;
+    for (int i = 0; i < T.nitems; i++)
+        if (T.items[i].parent == id)
+            return 1;
+    return 0;
+}
+
 static GVariant *item_props(const sni_item_t *it)
 {
     GVariantBuilder b;
@@ -121,9 +131,11 @@ static GVariant *item_props(const sni_item_t *it)
         g_variant_builder_add(&b, "{sv}", "label", g_variant_new_string(it->label));
         g_variant_builder_add(&b, "{sv}", "enabled", g_variant_new_boolean(it->enabled));
         if (it->check) {
-            g_variant_builder_add(&b, "{sv}", "toggle-type", g_variant_new_string("checkmark"));
+            g_variant_builder_add(&b, "{sv}", "toggle-type", g_variant_new_string(it->radio ? "radio" : "checkmark"));
             g_variant_builder_add(&b, "{sv}", "toggle-state", g_variant_new_int32(it->checked ? 1 : 0));
         }
+        if (has_children(it->id))
+            g_variant_builder_add(&b, "{sv}", "children-display", g_variant_new_string("submenu"));
     }
     g_variant_builder_add(&b, "{sv}", "visible", g_variant_new_boolean(TRUE));
     return g_variant_builder_end(&b);
@@ -131,26 +143,42 @@ static GVariant *item_props(const sni_item_t *it)
 
 static int item_id(int i) { return T.items[i].label ? T.items[i].id : 1000 + i; }
 
-static GVariant *layout(void)
+static GVariant *layout_node(int parent_id)
 {
     GVariantBuilder kids;
     g_variant_builder_init(&kids, G_VARIANT_TYPE("av"));
     for (int i = 0; i < T.nitems; i++) {
-        GVariantBuilder none;
-        g_variant_builder_init(&none, G_VARIANT_TYPE("av"));
-        g_variant_builder_add(&kids, "v", g_variant_new("(i@a{sv}av)", item_id(i), item_props(&T.items[i]), &none));
+        if (T.items[i].parent != parent_id)
+            continue;
+        if (T.items[i].label && has_children(T.items[i].id)) {
+            g_variant_builder_add(&kids, "v", layout_node(T.items[i].id));
+        } else {
+            GVariantBuilder none;
+            g_variant_builder_init(&none, G_VARIANT_TYPE("av"));
+            g_variant_builder_add(&kids, "v", g_variant_new("(i@a{sv}av)", item_id(i), item_props(&T.items[i]), &none));
+        }
     }
-    GVariantBuilder root;
-    g_variant_builder_init(&root, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&root, "{sv}", "children-display", g_variant_new_string("submenu"));
-    return g_variant_new("(ia{sv}av)", 0, &root, &kids);
+    if (parent_id == 0) {
+        GVariantBuilder root;
+        g_variant_builder_init(&root, G_VARIANT_TYPE("a{sv}"));
+        g_variant_builder_add(&root, "{sv}", "children-display", g_variant_new_string("submenu"));
+        return g_variant_new("(ia{sv}av)", 0, &root, &kids);
+    }
+    for (int i = 0; i < T.nitems; i++)
+        if (T.items[i].label && T.items[i].id == parent_id)
+            return g_variant_new("(i@a{sv}av)", parent_id, item_props(&T.items[i]), &kids);
+    GVariantBuilder empty;
+    g_variant_builder_init(&empty, G_VARIANT_TYPE("a{sv}"));
+    return g_variant_new("(ia{sv}av)", parent_id, &empty, &kids);
 }
 
 static void menu_call(GDBusConnection *c, const char *sender, const char *path, const char *iface, const char *method,
                       GVariant *params, GDBusMethodInvocation *inv, gpointer ud)
 {
     if (!strcmp(method, "GetLayout")) {
-        g_dbus_method_invocation_return_value(inv, g_variant_new("(u@(ia{sv}av))", T.revision, layout()));
+        gint32 pid = 0;
+        g_variant_get_child(params, 0, "i", &pid);
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(u@(ia{sv}av))", T.revision, layout_node(pid)));
     } else if (!strcmp(method, "GetGroupProperties")) {
         GVariantBuilder b;
         g_variant_builder_init(&b, G_VARIANT_TYPE("a(ia{sv})"));
@@ -185,7 +213,10 @@ static void menu_call(GDBusConnection *c, const char *sender, const char *path, 
             if (clicked[i] > 0 && clicked[i] < 1000 && T.cb.menu)
                 T.cb.menu(clicked[i]);
     } else if (!strcmp(method, "AboutToShow")) {
-        g_dbus_method_invocation_return_value(inv, g_variant_new("(b)", FALSE));
+        guint before = T.revision;
+        if (T.cb.about_to_show)
+            T.cb.about_to_show();
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(b)", T.revision != before));
     } else if (!strcmp(method, "AboutToShowGroup")) {
         GVariantBuilder a, b;
         g_variant_builder_init(&a, G_VARIANT_TYPE("ai"));
@@ -227,25 +258,39 @@ static void legacy_item(GtkMenuItem *mi, gpointer id)
         T.cb.menu(GPOINTER_TO_INT(id));
 }
 
-static void legacy_menu(GtkStatusIcon *i, guint button, guint time, gpointer ud)
+static GtkWidget *build_gtk_menu(int parent_id)
 {
     GtkWidget *m = gtk_menu_new();
     for (int k = 0; k < T.nitems; k++) {
         const sni_item_t *it = &T.items[k];
+        if (it->parent != parent_id)
+            continue;
         GtkWidget *mi;
         if (!it->label) {
             mi = gtk_separator_menu_item_new();
+        } else if (has_children(it->id)) {
+            mi = gtk_menu_item_new_with_label(it->label);
+            gtk_menu_item_set_submenu(GTK_MENU_ITEM(mi), build_gtk_menu(it->id));
         } else if (it->check) {
             mi = gtk_check_menu_item_new_with_label(it->label);
+            gtk_check_menu_item_set_draw_as_radio(GTK_CHECK_MENU_ITEM(mi), it->radio != 0);
             gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(mi), it->checked);
         } else {
             mi = gtk_menu_item_new_with_label(it->label);
         }
         gtk_widget_set_sensitive(mi, it->enabled || !it->label);
-        if (it->label)
+        if (it->label && !has_children(it->id))
             g_signal_connect(mi, "activate", G_CALLBACK(legacy_item), GINT_TO_POINTER(it->id));
         gtk_menu_shell_append(GTK_MENU_SHELL(m), mi);
     }
+    return m;
+}
+
+static void legacy_menu(GtkStatusIcon *i, guint button, guint time, gpointer ud)
+{
+    if (T.cb.about_to_show)
+        T.cb.about_to_show();
+    GtkWidget *m = build_gtk_menu(0);
     gtk_widget_show_all(m);
     gtk_menu_popup_at_pointer(GTK_MENU(m), NULL);
 }

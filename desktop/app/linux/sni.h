@@ -10,11 +10,14 @@ typedef struct {
     int id;            /* > 0; 0 = separator */
     const char *label;
     int enabled, check, checked;
+    int parent;        /* 0 = top-level, else id of parent submenu item */
+    int radio;         /* 1 = radio toggle style (when check != 0) */
 } sni_item_t;
 
 typedef struct {
     void (*activate)(void);         /* left click */
     void (*menu)(int id);           /* a menu item was chosen */
+    void (*about_to_show)(void);    /* optional: menu is about to open */
 } sni_cb_t;
 
 void sni_start(sni_cb_t cb);

@@ -72,5 +72,6 @@ void   rtc_set_min_kbps(rtc_t *r, int min_kbps);   /* <= 0: the default, 300 */
  * sender keeps it at. */
 void   rtc_set_estimate(rtc_t *r, int kbps);
 void   rtc_set_direct(rtc_t *r, int direct);
+void   rtc_set_iface(rtc_t *r, const char *iface);
 
 #endif

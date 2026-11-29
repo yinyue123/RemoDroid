@@ -12,6 +12,7 @@
 #include "desk.h"
 #include "enroll.h"
 #include "msg.h"
+#include "net.h"
 #include "rd_rtc.h"
 #include "wsc.h"
 
@@ -67,6 +68,7 @@ static void load_conf(void)
     D.notify = desk_conf_bool("desktop", "notify", 1);
     D.lock_on_disc = desk_conf_bool("desktop", "lock_on_disconnect", 0);
     D.audio = desk_conf_bool("desktop", "audio", 1);
+    snprintf(D.iface, sizeof D.iface, "%s", desk_conf("desktop", "interface", ""));
     /* a touch screen of its own, e.g. a container's Xorg with the inputtest driver (browser/) */
     static char touch[256];
     const char *t = desk_conf("input", "touch", "");
@@ -180,6 +182,7 @@ void desk_status_changed(void)
     if (dsk_problem(s.problem, sizeof s.problem) <= 0 && s.state == RD_CONNECTING)
         snprintf(s.problem, sizeof s.problem, "%s", G.wsc_problem);
     s.view_only = D.view_only;
+    snprintf(s.iface, sizeof s.iface, "%s", D.iface);
     rd_mutex_lock(&G.mu);
     int changed = memcmp(&s, &G.st, sizeof s) != 0;
     G.st = s;
@@ -555,16 +558,19 @@ static int apply_setting(const char *key, const char *val, char *err, size_t err
         snprintf(err, errcap, "unknown setting: %s", key);
         return -1;
     }
-    if (rd_conf_write(D.conf_path, sec, k, val) < 0) {
+    const char *wval = (!strcmp(sec, "desktop") && !strcmp(k, "interface") && (!val || !*val)) ? NULL : val;
+    if (rd_conf_write(D.conf_path, sec, k, wval) < 0) {
         snprintf(err, errcap, "cannot write %s", D.conf_path);
         return -1;
     }
-    LOGI("desktop.ini: [%s] %s = %s", sec, k, val);
+    LOGI("desktop.ini: [%s] %s = %s", sec, k, wval ? wval : "(default)");
     load_conf();
     if (!strcmp(sec, "desktop") && !strcmp(k, "view_only") && D.view_only)
         input_release_all();
     if (!strcmp(sec, "desktop") && !strcmp(k, "audio"))
         session_audio_update();
+    if (!strcmp(sec, "desktop") && !strcmp(k, "interface") && rd_rtc_stack())
+        rtc_set_iface(rd_rtc_stack(), D.iface);
     send_status();
     return 0;
 }
@@ -602,6 +608,8 @@ static void on_loop(void *ud, struct ev_loop *loop)
     for (int i = 0; i < D.nscreens; i++)
         LOGI("  screen %d: %dx%d px at %d,%d%s", i, D.screens[i].pw, D.screens[i].ph, D.screens[i].x, D.screens[i].y,
              D.screens[i].primary ? " (primary)" : "");
+    if (D.iface[0] && rd_rtc_stack())
+        rtc_set_iface(rd_rtc_stack(), D.iface);
     wsc_init(loop, (wsc_cb_t){ on_server_open, on_server_message, on_server_lost, status_json, on_server_state }, NULL);
     ev_timer_init(&G.tick, on_tick, 1., 1.);
     ev_timer_start(loop, &G.tick);
@@ -845,6 +853,21 @@ void rd_agent_set(const char *key, const char *value)
         rd_rtc_call(do_set, s);
     else
         free(s);
+}
+
+int rd_agent_netifs(rd_netif_t *out, int max)
+{
+    if (!out || max <= 0)
+        return 0;
+    int cap = max > 32 ? 32 : max;
+    net_if_t tmp[32];
+    int n = net_list_ifs(tmp, cap);
+    for (int i = 0; i < n; i++) {
+        snprintf(out[i].name, sizeof out[i].name, "%s", tmp[i].name);
+        snprintf(out[i].label, sizeof out[i].label, "%s", tmp[i].label);
+        snprintf(out[i].addr, sizeof out[i].addr, "%s", tmp[i].addr);
+    }
+    return n;
 }
 
 void rd_agent_status(rd_status_t *out)

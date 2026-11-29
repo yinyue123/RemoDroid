@@ -39,6 +39,7 @@ enum {
     IDC_INFO, IDC_UNPAIR, IDC_SHOWLOG, IDC_VIEWONLY, IDC_LOGIN, IDC_DISC, IDC_OPENPANEL, IDC_DROP, IDC_FILES,
     IDC_LOGTEXT = 300, IDC_LOGPATH, IDC_LOGCOPY, IDC_LOGFOLDER,
     IDC_FTLIST = 400, IDC_FTHINT, IDC_FTSEND, IDC_FTCLEAR, ID_FTOPEN, ID_FTFOLDER,
+    ID_IFACE_BASE = 500,
 };
 #define IDC_PAIR IDOK /* Enter in the window presses it */
 
@@ -274,6 +275,34 @@ static void tray_menu(int x, int y)
     AppendMenuW(m, MF_STRING, ID_FILES, L"File Transfer");
     AppendMenuW(m, MF_STRING, ID_LOG, L"Show log");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    HMENU nm = CreatePopupMenu();
+    rd_netif_t ifs[32];
+    int nif = rd_agent_netifs(ifs, 32);
+    int checked_id = ID_IFACE_BASE;
+    int last_id = ID_IFACE_BASE;
+    AppendMenuW(nm, MF_STRING, ID_IFACE_BASE, L"Default");
+    int found_cur = !g_st.iface[0];
+    for (int i = 0; i < nif; i++) {
+        int id = ID_IFACE_BASE + 1 + i;
+        wchar_t *lbl = wide(ifs[i].label);
+        AppendMenuW(nm, MF_STRING, (UINT_PTR)id, lbl);
+        free(lbl);
+        last_id = id;
+        if (g_st.iface[0] && _stricmp(g_st.iface, ifs[i].name) == 0) {
+            checked_id = id;
+            found_cur = 1;
+        }
+    }
+    if (!found_cur) {
+        int id = ++last_id;
+        wchar_t *cur = wide(g_st.iface), off[160];
+        swprintf(off, 160, L"%ls (offline)", cur);
+        free(cur);
+        AppendMenuW(nm, MF_STRING, (UINT_PTR)id, off);
+        checked_id = id;
+    }
+    CheckMenuRadioItem(nm, ID_IFACE_BASE, (UINT)last_id, (UINT)checked_id, MF_BYCOMMAND);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)nm, L"Network interface");
     rd_autostart_t as;
     int as_rc = rd_autostart_get(&as, NULL, 0);
     const wchar_t *login_label = as_rc < 0 ? L"Start at login (unknown)"
@@ -285,6 +314,14 @@ static void tray_menu(int x, int y)
     SetForegroundWindow(g_tray); /* so the menu closes when clicking elsewhere */
     int cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, g_tray, NULL);
     DestroyMenu(m);
+    if (cmd == ID_IFACE_BASE) {
+        rd_agent_set("desktop.interface", "");
+        return;
+    }
+    if (cmd > ID_IFACE_BASE && cmd <= ID_IFACE_BASE + nif) {
+        rd_agent_set("desktop.interface", ifs[cmd - ID_IFACE_BASE - 1].name);
+        return;
+    }
     switch (cmd) {
     case ID_DISCONNECT: rd_agent_end_session(); break;
     case ID_VIEWONLY: rd_agent_set("desktop.view_only", g_st.view_only ? "false" : "true"); break;

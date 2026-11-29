@@ -476,6 +476,34 @@ static void on_notify(void *ud, const char *text)
     [m addItemWithTitle:@"File Transfer" action:@selector(showFiles:) keyEquivalent:@""].target = self;
     [m addItemWithTitle:@"Show log" action:@selector(showLog:) keyEquivalent:@""].target = self;
     [m addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *ni = [m addItemWithTitle:@"Network interface" action:nil keyEquivalent:@""];
+    NSMenu *sub = [[NSMenu alloc] init];
+    NSString *cur = str(self.st.iface);
+    NSMenuItem *def = [sub addItemWithTitle:@"Default" action:@selector(selectIface:) keyEquivalent:@""];
+    def.target = self;
+    def.representedObject = @"";
+    def.state = cur.length == 0 ? NSControlStateValueOn : NSControlStateValueOff;
+    rd_netif_t ifs[32];
+    int nif = rd_agent_netifs(ifs, 32);
+    BOOL found = cur.length == 0;
+    for (int i = 0; i < nif; i++) {
+        NSString *nm = str(ifs[i].name);
+        NSMenuItem *it = [sub addItemWithTitle:str(ifs[i].label) action:@selector(selectIface:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = nm;
+        BOOL on = [cur isEqualToString:nm];
+        it.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+        if (on)
+            found = YES;
+    }
+    if (!found) {
+        NSMenuItem *it = [sub addItemWithTitle:[NSString stringWithFormat:@"%@ (offline)", cur]
+                                        action:@selector(selectIface:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = cur;
+        it.state = NSControlStateValueOn;
+    }
+    ni.submenu = sub;
     NSMenuItem *li = [m addItemWithTitle:@"Start at login" action:@selector(toggleLogin:) keyEquivalent:@""];
     li.target = self;
     li.state = [self loginEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
@@ -484,6 +512,7 @@ static void on_notify(void *ud, const char *text)
 
 - (void)disconnect:(id)sender { rd_agent_end_session(); }
 - (void)toggleViewOnly:(id)sender { rd_agent_set("desktop.view_only", self.st.view_only ? "false" : "true"); }
+- (void)selectIface:(NSMenuItem *)sender { rd_agent_set("desktop.interface", [sender.representedObject ?: @"" UTF8String]); }
 - (void)toggleLogin:(id)sender { [self setStartAtLogin:![self loginEnabled]]; [self refresh]; }
 
 /* the panel in a window of its own (web.m), not in the default browser */

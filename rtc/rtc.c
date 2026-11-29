@@ -631,3 +631,4 @@ void rtc_set_estimate(rtc_t *r, int kbps)
 }
 
 void rtc_set_direct(rtc_t *r, int direct) { net_set_direct(r->net, direct); }
+void rtc_set_iface(rtc_t *r, const char *iface) { net_set_iface(r->net, iface); }
