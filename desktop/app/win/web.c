@@ -301,8 +301,8 @@ struct win {
     WINDOWPLACEMENT place;
     HFONT font;
     int dpi;
-    int hover, hover_close, hover_plus, tracking; /* the pointer over the strip; -1 when over no tab */
-    int press_close, press_plus;                 /* a click that acts on release */
+    int hover, hover_close, hover_plus, hover_cap, tracking; /* pointer over strip; hover_cap: 1 min, 2 max, 3 close */
+    int press_close, press_plus, press_cap;                  /* a click that acts on release */
     int step, cell;                              /* one tab plus its gap, and one tab, as last laid out */
     struct tab *lifted;                          /* the tab being dragged along this strip */
     int lifted_x;                                /* its left edge, from the first tab's slot */
@@ -333,8 +333,10 @@ static void new_tab(struct win *w, const wchar_t *url);
 static struct win *win_new(const RECT *frame);
 
 static int S(const struct win *w, int px) { return MulDiv(px, w->dpi ? w->dpi : 96, 96); }
-static int strip_h(const struct win *w) { return w->fullscreen ? 0 : S(w, 36); }
+static int strip_h(const struct win *w) { return w->fullscreen ? 0 : S(w, 40); }
 static int tabs_x(const struct win *w) { return S(w, 8); }
+static int cap_btn_w(const struct win *w) { return S(w, 46); }
+static int cap_w(const struct win *w) { return cap_btn_w(w) * 3; }
 
 static struct win *win_of(HWND h)
 {
@@ -465,7 +467,7 @@ static void layout(struct win *w)
 {
     RECT r;
     GetClientRect(w->hwnd, &r);
-    int room = r.right - tabs_x(w) - S(w, 8) - S(w, 32);
+    int room = r.right - tabs_x(w) - S(w, 8) - S(w, 32) - cap_w(w) - S(w, 24);
     if (room < S(w, 40))
         room = S(w, 40);
     int slot = w->n ? room / w->n : room;
@@ -474,6 +476,18 @@ static void layout(struct win *w)
     if (w->cell < 1)
         w->cell = 1;
     w->step = w->cell + gap;
+}
+
+static int hit_cap(const struct win *w, POINT p)
+{
+    RECT r;
+    if (w->fullscreen || p.y < 0 || p.y >= strip_h(w) || !GetClientRect(w->hwnd, &r))
+        return 0;
+    int bw = cap_btn_w(w);
+    if (p.x < r.right - bw * 3 || p.x >= r.right)
+        return 0;
+    int idx = (p.x - (r.right - bw * 3)) / bw;
+    return idx >= 0 && idx < 3 ? idx + 1 : 0; /* 1 = min, 2 = max/restore, 3 = close */
 }
 
 static int closable(const struct win *w) { return w->cell >= S(w, 72); }
@@ -620,6 +634,42 @@ static void paint(struct win *w)
         glyph_line(m, cx, cy - k, cx, cy + k + 1);
         SelectObject(m, op);
         DeleteObject(pen);
+        /* window caption buttons (minimize, maximize/restore, close), merged into the tab bar */
+        int bw = cap_btn_w(w), zoomed = IsZoomed(w->hwnd);
+        for (int b = 1; b <= 3; b++) {
+            RECT br = { cr.right - (4 - b) * bw, 0, cr.right - (3 - b) * bw, h };
+            int hot = (w->hover_cap == b && !g_drag.t);
+            if (hot) {
+                HBRUSH hb = CreateSolidBrush(b == 3 ? RGB(232, 17, 35) : col_hover());
+                FillRect(m, &br, hb);
+                DeleteObject(hb);
+            }
+            COLORREF gc = (hot && b == 3) ? RGB(255, 255, 255) : col_text();
+            HPEN cp = CreatePen(PS_SOLID, S(w, 1), gc);
+            HGDIOBJ ocp = SelectObject(m, cp), obr = SelectObject(m, GetStockObject(NULL_BRUSH));
+            int bx = (br.left + br.right) / 2, by = (br.top + br.bottom) / 2, sz = S(w, 5);
+            if (b == 1) {
+                glyph_line(m, bx - sz, by, bx + sz + 1, by);
+            } else if (b == 2) {
+                if (zoomed) {
+                    int off = S(w, 2);
+                    Rectangle(m, bx - sz + off, by - sz - off, bx + sz + off, by + sz - off);
+                    HBRUSH fill = CreateSolidBrush(hot ? col_hover() : col_strip());
+                    RECT fg = { bx - sz, by - sz + off, bx + sz - off, by + sz + off };
+                    FillRect(m, &fg, fill);
+                    DeleteObject(fill);
+                    Rectangle(m, fg.left, fg.top, fg.right, fg.bottom);
+                } else {
+                    Rectangle(m, bx - sz, by - sz, bx + sz + 1, by + sz + 1);
+                }
+            } else {
+                glyph_line(m, bx - sz, by - sz, bx + sz + 1, by + sz + 1);
+                glyph_line(m, bx + sz, by - sz, bx - sz - 1, by + sz + 1);
+            }
+            SelectObject(m, obr);
+            SelectObject(m, ocp);
+            DeleteObject(cp);
+        }
         BitBlt(dc, 0, 0, cr.right, h, m, 0, 0, SRCCOPY);
         SelectObject(m, ofont);
         SelectObject(m, obm);
@@ -1050,11 +1100,12 @@ static void fullscreen_changed(ICoreWebView2 *v)
 
 static void hover(struct win *w, POINT p)
 {
-    int on_close, i = hit_tab(w, p, &on_close), plus = hit_plus(w, p);
-    if (i != w->hover || on_close != w->hover_close || plus != w->hover_plus) {
+    int on_close, i = hit_tab(w, p, &on_close), plus = hit_plus(w, p), cap = hit_cap(w, p);
+    if (i != w->hover || on_close != w->hover_close || plus != w->hover_plus || cap != w->hover_cap) {
         w->hover = i;
         w->hover_close = on_close;
         w->hover_plus = plus;
+        w->hover_cap = cap;
         strip_changed(w);
     }
     if (!w->tracking) {
@@ -1070,6 +1121,44 @@ static LRESULT CALLBACK web_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return DefWindowProcW(h, msg, wp, lp);
     POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
     switch (msg) {
+    case WM_NCCALCSIZE:
+        if (wp && !w->fullscreen) {
+            NCCALCSIZE_PARAMS *nc = (NCCALCSIZE_PARAMS *)lp;
+            UINT dpi = (UINT)(w->dpi ? w->dpi : 96);
+            int fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            int fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            nc->rgrc[0].left += fx;
+            nc->rgrc[0].right -= fx;
+            nc->rgrc[0].bottom -= fy;
+            if (IsZoomed(h))
+                nc->rgrc[0].top += fy;
+            return 0;
+        }
+        break;
+    case WM_NCHITTEST:
+        if (!w->fullscreen) {
+            LRESULT ht = DefWindowProcW(h, msg, wp, lp);
+            if (ht != HTCLIENT)
+                return ht;
+            POINT c = p;
+            ScreenToClient(h, &c);
+            RECT cr;
+            GetClientRect(h, &cr);
+            if (!IsZoomed(h) && c.y >= 0 && c.y < S(w, 5)) {
+                if (c.x < S(w, 8))
+                    return HTTOPLEFT;
+                if (c.x >= cr.right - S(w, 8))
+                    return HTTOPRIGHT;
+                return HTTOP;
+            }
+            if (c.y >= 0 && c.y < strip_h(w)) {
+                if (hit_cap(w, c) || hit_tab(w, c, &(int){ 0 }) >= 0 || hit_plus(w, c))
+                    return HTCLIENT;
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+        break;
     case WM_PAINT:
         paint(w);
         return 0;
@@ -1121,12 +1210,17 @@ static LRESULT CALLBACK web_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         w->tracking = 0;
         w->hover = -1;
-        w->hover_close = w->hover_plus = 0;
+        w->hover_close = w->hover_plus = w->hover_cap = 0;
         strip_changed(w);
         return 0;
     case WM_LBUTTONDOWN: {
+        int cap = hit_cap(w, p);
         int on_close, i = hit_tab(w, p, &on_close);
-        w->press_close = w->press_plus = 0;
+        w->press_close = w->press_plus = w->press_cap = 0;
+        if (cap) {
+            w->press_cap = cap;
+            return 0;
+        }
         if (i >= 0 && on_close) {
             w->press_close = 1;
             return 0;
@@ -1149,9 +1243,17 @@ static LRESULT CALLBACK web_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             drag_end();
             return 0;
         }
+        int cap = hit_cap(w, p), was_cap = w->press_cap;
         int on_close, i = hit_tab(w, p, &on_close), was_close = w->press_close, was_plus = w->press_plus;
-        w->press_close = w->press_plus = 0;
-        if (was_close && i >= 0 && on_close)
+        w->press_close = w->press_plus = w->press_cap = 0;
+        if (was_cap && cap == was_cap) {
+            if (cap == 1)
+                PostMessageW(h, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+            else if (cap == 2)
+                PostMessageW(h, WM_SYSCOMMAND, IsZoomed(h) ? SC_RESTORE : SC_MAXIMIZE, 0);
+            else if (cap == 3)
+                PostMessageW(h, WM_CLOSE, 0, 0);
+        } else if (was_close && i >= 0 && on_close)
             tab_close(w->tabs[i]); /* the last tab takes the window (and w) with it */
         else if (was_plus && hit_plus(w, p))
             open_tab(w);
@@ -1277,6 +1379,7 @@ static struct win *win_new(const RECT *frame)
     }
     win_font(w);
     dark_frame(w->hwnd);
+    SetWindowPos(w->hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     HMENU m = GetSystemMenu(w->hwnd, FALSE);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, SC_NEWTAB, L"New tab\tCtrl+T");
