@@ -431,6 +431,10 @@ dsk_capture_t *dsk_capture_open(const dsk_screen_t *s, char *err, size_t cap)
         LOGI("capture: GDI %dx%d at %d,%d (%s)", c->w, c->h, c->x, c->y, why);
         return c;
     }
+    if (ri_session_locked() && (c->lock = lock_open()) != NULL) {
+        LOGI("capture: lock/logon screen %dx%d at %d,%d through the RemoDroidInput helper", c->w, c->h, c->x, c->y);
+        return c;
+    }
     snprintf(err, cap, "%s; GDI capture failed too", why);
     dsk_capture_close(c);
     return NULL;

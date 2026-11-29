@@ -37,6 +37,10 @@ static struct {
     HANDLE stop, kick; /* events: stop; look at the sessions again */
     struct { DWORD sid; HANDLE proc; ULONGLONG retry; } h[MAX_SESSIONS];
     int nh;
+    /* pre-login agent (remodroid-desktopd.exe) on the boot logon screen before any user signs in */
+    DWORD pre_sid;
+    HANDLE pre_proc;
+    ULONGLONG pre_retry;
 } S;
 
 /* ---------------- log: %ProgramData%\RemoDroid\input-service.log ---------------- */
@@ -282,18 +286,104 @@ static HANDLE start_helper(DWORD sid)
     return proc;
 }
 
-/* A helper in each active session; none in sessions that ended. */
+static int session_has_user(DWORD sid)
+{
+    LPWSTR user = NULL;
+    DWORD bytes = 0;
+    int has = 0;
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sid, WTSUserName, &user, &bytes)) {
+        has = (user && user[0]);
+        WTSFreeMemory(user);
+    }
+    return has;
+}
+
+static int tray_running(void)
+{
+    HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\RemoDroidTray");
+    if (m) {
+        CloseHandle(m);
+        return 1;
+    }
+    return 0;
+}
+
+static int read_prelogin_cfg(wchar_t *exe, size_t exe_cap, wchar_t *conf, size_t conf_cap)
+{
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\RemoDroid", 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return 0;
+    DWORD t1 = 0, cb1 = (DWORD)(exe_cap * sizeof(wchar_t));
+    DWORD t2 = 0, cb2 = (DWORD)(conf_cap * sizeof(wchar_t));
+    int ok = RegQueryValueExW(k, L"AgentExe", NULL, &t1, (LPBYTE)exe, &cb1) == ERROR_SUCCESS && t1 == REG_SZ &&
+             RegQueryValueExW(k, L"AgentConf", NULL, &t2, (LPBYTE)conf, &cb2) == ERROR_SUCCESS && t2 == REG_SZ;
+    RegCloseKey(k);
+    if (!ok || !exe[0] || !conf[0])
+        return 0;
+    if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES || GetFileAttributesW(conf) == INVALID_FILE_ATTRIBUTES)
+        return 0;
+    return 1;
+}
+
+static HANDLE start_prelogin(DWORD sid)
+{
+    wchar_t exe[MAX_PATH], conf[MAX_PATH];
+    if (!read_prelogin_cfg(exe, MAX_PATH, conf, MAX_PATH))
+        return NULL;
+    HANDLE me = NULL, tok = NULL, proc = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &me) &&
+        DuplicateTokenEx(me, MAXIMUM_ALLOWED, NULL, SecurityImpersonation, TokenPrimary, &tok) &&
+        SetTokenInformation(tok, TokenSessionId, &sid, sizeof sid)) {
+        wchar_t dir[MAX_PATH], cmd[MAX_PATH * 2 + 32];
+        wcsncpy(dir, exe, MAX_PATH - 1);
+        dir[MAX_PATH - 1] = 0;
+        wchar_t *slash = wcsrchr(dir, L'\\');
+        if (slash)
+            *slash = 0;
+        swprintf(cmd, MAX_PATH * 2 + 32, L"\"%ls\" -c \"%ls\"", exe, conf);
+        STARTUPINFOW si = { .cb = sizeof si, .lpDesktop = L"winsta0\\winlogon" };
+        PROCESS_INFORMATION pi;
+        if (CreateProcessAsUserW(tok, exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, dir, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            proc = pi.hProcess;
+            say(L"service: pre-login agent started in session %lu", sid);
+        } else {
+            say(L"service: cannot start pre-login agent in session %lu (error %lu)", sid, GetLastError());
+        }
+    }
+    if (tok)
+        CloseHandle(tok);
+    if (me)
+        CloseHandle(me);
+    return proc;
+}
+
+static void stop_prelogin(const wchar_t *why)
+{
+    if (!S.pre_proc)
+        return;
+    say(L"service: stopping pre-login agent (%ls)", why);
+    TerminateProcess(S.pre_proc, 0);
+    CloseHandle(S.pre_proc);
+    S.pre_proc = NULL;
+    S.pre_sid = 0;
+}
+
+/* A helper in each active session (and the boot logon console session); none in sessions that ended.
+ * Also runs a pre-login agent on the console logon screen before any user signs in. */
 static void reconcile(void)
 {
     WTS_SESSION_INFOW *si = NULL;
     DWORD n = 0;
     if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &si, &n))
         n = 0;
+    DWORD csid = WTSGetActiveConsoleSessionId();
     ULONGLONG now = GetTickCount64();
     for (int i = 0; i < S.nh; i++) { /* ended helpers and sessions */
         int active = 0;
         for (DWORD j = 0; j < n; j++)
-            if (si[j].SessionId == S.h[i].sid && si[j].State == WTSActive)
+            if (si[j].SessionId == S.h[i].sid &&
+                (si[j].State == WTSActive || (si[j].SessionId == csid && si[j].State == WTSConnected)))
                 active = 1;
         int alive = S.h[i].proc && WaitForSingleObject(S.h[i].proc, 0) == WAIT_TIMEOUT;
         if (!alive && S.h[i].proc) {
@@ -310,7 +400,9 @@ static void reconcile(void)
         }
     }
     for (DWORD j = 0; j < n; j++) {
-        if (si[j].State != WTSActive || si[j].SessionId == 0)
+        int want = si[j].SessionId != 0 &&
+                   (si[j].State == WTSActive || (si[j].SessionId == csid && si[j].State == WTSConnected));
+        if (!want)
             continue;
         int k = -1;
         for (int i = 0; i < S.nh; i++)
@@ -329,6 +421,27 @@ static void reconcile(void)
         }
     }
     WTSFreeMemory(si);
+
+    /* pre-login agent: run on the console logon screen before anyone signs in, stop once a user signs in */
+    if (S.pre_proc && WaitForSingleObject(S.pre_proc, 0) != WAIT_TIMEOUT) {
+        CloseHandle(S.pre_proc);
+        S.pre_proc = NULL;
+        S.pre_retry = now + 3000;
+    }
+    int want_pre = csid != 0 && csid != 0xFFFFFFFF && !session_has_user(csid) && !tray_running();
+    if (!want_pre) {
+        stop_prelogin(tray_running() ? L"tray took over" : L"user signed in");
+    } else {
+        if (S.pre_proc && S.pre_sid != csid)
+            stop_prelogin(L"console session changed");
+        if (!S.pre_proc && now >= S.pre_retry) {
+            S.pre_proc = start_prelogin(csid);
+            if (S.pre_proc)
+                S.pre_sid = csid;
+            else
+                S.pre_retry = now + 10000;
+        }
+    }
 }
 
 static void report(DWORD state)
@@ -370,17 +483,20 @@ static void WINAPI service_main(DWORD argc, LPWSTR *argv)
     say(L"service: started");
     for (;;) {
         reconcile();
-        HANDLE w[2 + MAX_SESSIONS] = { S.stop, S.kick };
+        HANDLE w[3 + MAX_SESSIONS] = { S.stop, S.kick };
         DWORD nw = 2;
         for (int i = 0; i < S.nh; i++)
             if (S.h[i].proc)
                 w[nw++] = S.h[i].proc;
+        if (S.pre_proc)
+            w[nw++] = S.pre_proc;
         DWORD r = WaitForMultipleObjects(nw, w, FALSE, 3000);
         if (r == WAIT_OBJECT_0)
             break;
         if (r == WAIT_OBJECT_0 + 1)
             Sleep(500); /* a session change: let the session finish signing in */
     }
+    stop_prelogin(L"service stopping");
     for (int i = 0; i < S.nh; i++)
         if (S.h[i].proc)
             TerminateProcess(S.h[i].proc, 0);

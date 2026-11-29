@@ -123,11 +123,21 @@ int ri_session_locked(void)
     DWORD sid = 0, n = 0;
     WTSINFOEXW *info = NULL;
     ProcessIdToSessionId(GetCurrentProcessId(), &sid);
-    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sid, WTSSessionInfoEx, (LPWSTR *)&info, &n) || !info)
-        return 0;
-    int locked = info->Level == 1 && info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK;
-    WTSFreeMemory(info);
-    return locked;
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sid, WTSSessionInfoEx, (LPWSTR *)&info, &n) && info) {
+        int locked = info->Level == 1 && info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK;
+        WTSFreeMemory(info);
+        if (locked)
+            return 1;
+    }
+    /* Before anyone signs in (the boot logon screen), SessionFlags can be UNKNOWN while WTSUserName is empty. */
+    LPWSTR user = NULL;
+    DWORD ubytes = 0;
+    int no_user = 0;
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sid, WTSUserName, &user, &ubytes)) {
+        no_user = (!user || !user[0]);
+        WTSFreeMemory(user);
+    }
+    return no_user;
 }
 
 #ifdef RD_INPUT_HELPER

@@ -1444,6 +1444,28 @@ static LRESULT CALLBACK tray_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+/* Records where remodroid-desktopd.exe and desktop.ini live so RemoDroidInput can start a pre-login
+ * agent on the boot logon screen before anyone signs in. Best-effort (needs admin, which we have). */
+static void register_prelogin_cfg(const char *conf_path)
+{
+    wchar_t exe[MAX_PATH], *slash;
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH))
+        return;
+    if ((slash = wcsrchr(exe, L'\\')))
+        wcscpy(slash + 1, L"remodroid-desktopd.exe");
+    const char *cp = conf_path && *conf_path ? conf_path : rd_agent_default_conf();
+    wchar_t *wconf = wide(cp);
+    HKEY k = NULL;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\RemoDroid", 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) ==
+        ERROR_SUCCESS) {
+        RegSetValueExW(k, L"AgentExe", 0, REG_SZ, (const BYTE *)exe, (DWORD)((wcslen(exe) + 1) * sizeof(wchar_t)));
+        RegSetValueExW(k, L"AgentConf", 0, REG_SZ, (const BYTE *)wconf,
+                       (DWORD)((wcslen(wconf) + 1) * sizeof(wchar_t)));
+        RegCloseKey(k);
+    }
+    free(wconf);
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
 {
     g_inst = inst;
@@ -1464,6 +1486,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
             PostMessageW(other, WM_SHOWWIN, 0, 0);
         return 0;
     }
+    /* tells the RemoDroidInput service that the interactive tray app is running (hands off pre-login agent) */
+    HANDLE gmtx = CreateMutexW(NULL, TRUE, L"Global\\RemoDroidTray");
     WNDCLASSW tc = { .lpfnWndProc = tray_proc, .hInstance = inst, .lpszClassName = TRAY_CLASS };
     RegisterClassW(&tc);
     WNDCLASSW wc = { .lpfnWndProc = win_proc, .hInstance = inst, .lpszClassName = WIN_CLASS,
@@ -1499,6 +1523,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
         return 1;
     }
     rd_agent_status(&g_st);
+    register_prelogin_cfg(conf);
     tray_update(0);
     g_rx_seq = rd_agent_received_seq();
     SetTimer(g_tray, 1, 700, NULL);
@@ -1512,6 +1537,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
         DispatchMessageW(&m);
     }
     free(conf);
+    if (gmtx) {
+        ReleaseMutex(gmtx);
+        CloseHandle(gmtx);
+    }
     ReleaseMutex(mtx);
     return 0;
 }
