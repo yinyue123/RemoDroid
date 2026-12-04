@@ -136,6 +136,7 @@ func (m *Manager) SendLine(line string) error {
 
 func (m *Manager) SetPower(on bool) error {
 	if on {
+		unblockBluetoothRfkill()
 		if err := m.SendLine("power on"); err != nil {
 			return err
 		}
@@ -144,6 +145,27 @@ func (m *Manager) SetPower(on bool) error {
 		return nil
 	}
 	return m.SendLine("power off")
+}
+
+// unblockBluetoothRfkill clears any kernel rfkill soft-block on bluetooth adapters
+// (e.g. Marlin3 hci0 created after btattach on boot starts soft-blocked).
+func unblockBluetoothRfkill() {
+	entries, err := filepath.Glob("/sys/class/rfkill/rfkill*")
+	if err != nil {
+		return
+	}
+	for _, dir := range entries {
+		t, err := os.ReadFile(filepath.Join(dir, "type"))
+		if err != nil || strings.TrimSpace(string(t)) != "bluetooth" {
+			continue
+		}
+		softPath := filepath.Join(dir, "soft")
+		if s, err := os.ReadFile(softPath); err == nil && strings.TrimSpace(string(s)) == "1" {
+			if err := os.WriteFile(softPath, []byte("0\n"), 0644); err == nil {
+				log.Printf("bluetooth: unblocked rfkill soft-block at %s", dir)
+			}
+		}
+	}
 }
 
 func (m *Manager) SetScan(on bool) error {
@@ -290,6 +312,7 @@ func (m *Manager) runOneSession() {
 	m.mu.Unlock()
 
 	time.Sleep(500 * time.Millisecond)
+	unblockBluetoothRfkill()
 	_ = m.SendLine("power on")
 	_ = m.SendLine("pairable on")
 	_ = m.SendLine("discoverable-timeout 0")
@@ -338,6 +361,12 @@ func (m *Manager) runOneSession() {
 func (m *Manager) autoReconnectLoop() {
 	time.Sleep(8 * time.Second)
 	for {
+		unblockBluetoothRfkill()
+		adapter := m.AdapterInfo()
+		if adapter.Available && !adapter.Powered {
+			_ = m.SetPower(true)
+			time.Sleep(1 * time.Second)
+		}
 		mac := m.GetAutoConnect()
 		if mac != "" {
 			info := m.GetDeviceInfo(mac)
