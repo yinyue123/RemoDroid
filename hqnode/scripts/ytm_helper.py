@@ -159,13 +159,14 @@ def main():
             write_netscape_from_raw(raw_text, netscape_out)
 
             browser_auth = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
-                "Accept": "*/*",
-                "Accept-Language": "en-US,en;q=0.5",
-                "Content-Type": "application/json",
-                "X-Goog-AuthUser": "0",
+                "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
+                "accept": "*/*",
+                "accept-language": "en-US,en;q=0.5",
+                "content-type": "application/json",
+                "authorization": "SAPISIDHASH 0_0",
+                "x-goog-authuser": "0",
                 "x-origin": "https://music.youtube.com",
-                "Cookie": cookie_header,
+                "cookie": cookie_header,
             }
             os.makedirs(os.path.dirname(headers_out), exist_ok=True)
             with open(headers_out, "w", encoding="utf-8") as f:

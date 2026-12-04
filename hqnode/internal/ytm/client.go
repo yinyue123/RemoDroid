@@ -111,7 +111,7 @@ func (c *Client) SetupCookies(rawCookies string) (int, error) {
 	}
 	defer os.Remove(tmpPath)
 
-	out, err := c.runHelper(25*time.Second, "setup_cookies", tmpPath, c.CookiesPath, c.HeadersPath)
+	out, err := c.runHelper(60*time.Second, "setup_cookies", tmpPath, c.CookiesPath, c.HeadersPath)
 	if err != nil {
 		return 0, err
 	}
