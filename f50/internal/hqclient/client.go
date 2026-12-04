@@ -654,7 +654,7 @@ func (c *Client) SyncCatalog() {
 		num := fmt.Sprintf("%d", 2001+i)
 		newMap[num] = catalogEntry{Kind: "playlist", ID: p.ID, Title: p.Title}
 		contacts = append(contacts, phone.Contact{
-			Name:   "[歌单] " + p.Title,
+			Name:   "[Playlist] " + p.Title,
 			Number: num,
 		})
 	}
@@ -665,7 +665,7 @@ func (c *Client) SyncCatalog() {
 		num := fmt.Sprintf("%d", 3001+i)
 		newMap[num] = catalogEntry{Kind: "album", ID: a.ID, Title: a.Title}
 		contacts = append(contacts, phone.Contact{
-			Name:   "[专辑] " + a.Title,
+			Name:   "[Album] " + a.Title,
 			Number: num,
 		})
 	}
@@ -676,7 +676,7 @@ func (c *Client) SyncCatalog() {
 		num := fmt.Sprintf("%d", 4001+i)
 		newMap[num] = catalogEntry{Kind: "artist", ID: ar.ID, Title: ar.Name}
 		contacts = append(contacts, phone.Contact{
-			Name:   "[歌手] " + ar.Name,
+			Name:   "[Artist] " + ar.Name,
 			Number: num,
 		})
 	}

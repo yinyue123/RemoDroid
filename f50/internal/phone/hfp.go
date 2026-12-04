@@ -47,8 +47,8 @@ type Contact struct {
 
 // DefaultContacts are exposed to the car head unit via PBAP.
 var DefaultContacts = []Contact{
-	{Handle: "1.vcf", Name: "自身网络", Number: "1001"},
-	{Handle: "2.vcf", Name: "连接手机热点", Number: "1002"},
+	{Handle: "1.vcf", Name: "00 Cellular Network", Number: "1001"},
+	{Handle: "2.vcf", Name: "00 Phone Hotspot", Number: "1002"},
 }
 
 // HFPStatus summarizes the virtual phone (HFP AG) state.

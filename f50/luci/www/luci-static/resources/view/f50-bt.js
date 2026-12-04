@@ -213,7 +213,7 @@ return view.extend({
 				phoneEl.textContent = ptxt;
 				phoneEl.style.color = '#5cb85c';
 			} else if (phone.registered) {
-				phoneEl.textContent = 'Ready (HFP + PBAP Phonebook: 1001 自身网络 / 1002 连接手机热点)';
+				phoneEl.textContent = 'Ready (HFP + PBAP Phonebook: 1001 Cellular Network / 1002 Phone Hotspot)';
 				phoneEl.style.color = '';
 			} else {
 				phoneEl.textContent = 'Registering...';
@@ -470,7 +470,7 @@ return view.extend({
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, 'Phone Hotspot & Car Dial Switch'),
 				E('div', { 'class': 'cbi-section-descr', 'style': 'margin-bottom:10px;' },
-					'Dial from your car phonebook: "自身网络" (1001) or "连接手机热点" (1002). Because F50 Wi-Fi cannot run AP and Client simultaneously, switching to Phone Hotspot temporarily disables F50 AP; disconnecting Bluetooth or connection timeout automatically restores Cellular & AP.'),
+					'Dial from your car phonebook: "00 Cellular Network" (1001) or "00 Phone Hotspot" (1002). Because F50 Wi-Fi cannot run AP and Client simultaneously, switching to Phone Hotspot temporarily disables F50 AP; disconnecting Bluetooth or connection timeout automatically restores Cellular & AP.'),
 				E('div', { 'class': 'table' }, [
 					E('div', { 'class': 'tr' }, [
 						E('div', { 'class': 'td left', 'style': 'width:30%' }, 'Current Network Mode'),
