@@ -19,7 +19,11 @@ import (
 	"f50-bt/internal/phone"
 )
 
-const ConfigFile = "/etc/f50-bt/hqnode.json"
+const (
+	ConfigFile       = "/etc/f50-bt/hqnode.json"
+	CatalogCacheFile = "/etc/f50-bt/catalog_cache.json"
+	CallsCacheFile   = "/etc/f50-bt/calls_cache.json"
+)
 
 type Config struct {
 	Enabled    bool   `json:"enabled"`
@@ -93,8 +97,68 @@ func NewClient(ep *a2dp.Endpoint, pbap *phone.PBAPServer, getNetMode func() stri
 	}
 	c.avrcp = a2dp.NewAVRCPPlayer(c.SendRemoteControl)
 	c.loadConfig()
+	c.loadCachedCatalog()
+	c.loadCachedCalls()
 	go c.runLoop()
 	return c
+}
+
+type cachedCatalog struct {
+	Map      map[string]catalogEntry `json:"map"`
+	Contacts []phone.Contact         `json:"contacts"`
+}
+
+func (c *Client) loadCachedCatalog() {
+	b, err := os.ReadFile(CatalogCacheFile)
+	if err != nil {
+		return
+	}
+	var cc cachedCatalog
+	if json.Unmarshal(b, &cc) != nil || len(cc.Contacts) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.catalog = cc.Map
+	c.mu.Unlock()
+	if c.pbap != nil {
+		c.pbap.SetContacts(cc.Contacts)
+	}
+	log.Printf("hqclient: loaded %d cached catalog contacts from disk", len(cc.Contacts))
+}
+
+func (c *Client) saveCachedCatalog(m map[string]catalogEntry, contacts []phone.Contact) {
+	if len(contacts) == 0 {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(CatalogCacheFile), 0755)
+	if b, err := json.Marshal(cachedCatalog{Map: m, Contacts: contacts}); err == nil {
+		_ = os.WriteFile(CatalogCacheFile, b, 0644)
+	}
+}
+
+func (c *Client) loadCachedCalls() {
+	b, err := os.ReadFile(CallsCacheFile)
+	if err != nil {
+		return
+	}
+	var items []phone.Contact
+	if json.Unmarshal(b, &items) != nil || len(items) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.callCount = len(items)
+	c.mu.Unlock()
+	if c.pbap != nil {
+		c.pbap.SetRecentCalls(items)
+	}
+	log.Printf("hqclient: loaded %d cached call tracks from disk", len(items))
+}
+
+func (c *Client) saveCachedCalls(items []phone.Contact) {
+	_ = os.MkdirAll(filepath.Dir(CallsCacheFile), 0755)
+	if b, err := json.Marshal(items); err == nil {
+		_ = os.WriteFile(CallsCacheFile, b, 0644)
+	}
 }
 
 // SendRemoteControl forwards car steering-wheel AVRCP commands (next/prev/play/pause) to HQNode.
@@ -620,6 +684,7 @@ func (c *Client) SyncCatalog() {
 	c.mu.Lock()
 	c.catalog = newMap
 	c.mu.Unlock()
+	c.saveCachedCatalog(newMap, contacts)
 	c.pbap.SetContacts(contacts)
 	log.Printf("hqclient: synced catalog to PBAP Contacts (playlists=%d albums=%d artists=%d)",
 		len(data.Playlists), len(data.Albums), len(data.Artists))
@@ -677,6 +742,7 @@ func (c *Client) HandleDial(number string) bool {
 		c.mu.Lock()
 		c.callCount = len(callItems)
 		c.mu.Unlock()
+		c.saveCachedCalls(callItems)
 		if c.pbap != nil {
 			c.pbap.SetRecentCalls(callItems)
 		}
