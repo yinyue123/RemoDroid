@@ -366,6 +366,16 @@ func (ep *Endpoint) ElapsedSec() int {
 	return ep.streamer.ElapsedSec()
 }
 
+// PlaybackSeq returns a monotonic counter incremented whenever a new track emits its first A2DP packet.
+func (ep *Endpoint) PlaybackSeq() uint64 {
+	return ep.streamer.PlaybackSeq()
+}
+
+// WaitNextPlaybackStart waits until a new track actually starts outputting audio to Bluetooth.
+func (ep *Endpoint) WaitNextPlaybackStart(prevSeq uint64, timeout time.Duration) bool {
+	return ep.streamer.WaitNextPlaybackStart(prevSeq, timeout)
+}
+
 // Stop stops any active audio stream.
 func (ep *Endpoint) Stop() {
 	ep.streamer.Stop()

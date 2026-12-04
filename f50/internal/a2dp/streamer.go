@@ -35,10 +35,53 @@ type Streamer struct {
 	done       chan struct{}
 	streaming  bool
 	elapsedSec atomic.Int64
+	playSeq    atomic.Uint64
+	startCh    chan struct{}
 }
 
 func NewStreamer(ep *Endpoint) *Streamer {
-	return &Streamer{ep: ep}
+	return &Streamer{
+		ep:      ep,
+		startCh: make(chan struct{}),
+	}
+}
+
+func (s *Streamer) PlaybackSeq() uint64 {
+	return s.playSeq.Load()
+}
+
+func (s *Streamer) notifyPlaybackStarted() {
+	s.playSeq.Add(1)
+	s.mu.Lock()
+	close(s.startCh)
+	s.startCh = make(chan struct{})
+	s.mu.Unlock()
+}
+
+// WaitNextPlaybackStart blocks until a new audio stream emits its first A2DP packet (playSeq > prevSeq),
+// or until timeout elapses.
+func (s *Streamer) WaitNextPlaybackStart(prevSeq uint64, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if s.playSeq.Load() > prevSeq {
+			return true
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		s.mu.Lock()
+		ch := s.startCh
+		s.mu.Unlock()
+		if s.playSeq.Load() > prevSeq {
+			return true
+		}
+		select {
+		case <-ch:
+		case <-time.After(rem):
+			return s.playSeq.Load() > prevSeq
+		}
+	}
 }
 
 func (s *Streamer) IsStreaming() bool {
@@ -331,6 +374,9 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 
 		if _, err := syscall.Write(rawFD, raw); err != nil {
 			return fmt.Errorf("write A2DP socket: %w", err)
+		}
+		if seq == 1 {
+			s.notifyPlaybackStarted()
 		}
 
 		seq++

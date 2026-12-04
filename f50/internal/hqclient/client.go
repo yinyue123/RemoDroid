@@ -706,6 +706,7 @@ func (c *Client) HandleDial(number string) bool {
 
 	// 2xxx / 3xxx / 4xxx: Open playlist / album / artist -> start playing & populate Calls (och.vcf)
 	if isCatalog {
+		prevSeq := c.ep.PlaybackSeq()
 		log.Printf("hqclient: dial %s -> opening %s %q (%s)", number, entry.Kind, entry.Title, entry.ID)
 		c.postJSON(cfg, "/api/player/target", map[string]any{"target": cfg.DeviceID}, nil)
 
@@ -749,6 +750,10 @@ func (c *Client) HandleDial(number string) bool {
 		if c.onNotify != nil {
 			c.onNotify(fmt.Sprintf("Loaded %q (%d tracks) into Car Calls", entry.Title, len(callItems)))
 		}
+		// Keep the virtual call active while buffering; hang up as soon as audio begins playing.
+		if len(callItems) > 0 {
+			c.ep.WaitNextPlaybackStart(prevSeq, 15*time.Second)
+		}
 		return true
 	}
 
@@ -756,10 +761,13 @@ func (c *Client) HandleDial(number string) bool {
 	if strings.HasPrefix(number, "5") && len(number) == 4 {
 		n, err := strconv.Atoi(number)
 		if err == nil && n >= 5001 && (callCount == 0 || n-5001 < callCount) {
+			prevSeq := c.ep.PlaybackSeq()
 			idx := n - 5001
 			log.Printf("hqclient: dial %s -> playing track index %d", number, idx)
 			c.postJSON(cfg, "/api/player/target", map[string]any{"target": cfg.DeviceID}, nil)
-			_ = c.postJSON(cfg, "/api/player/play", map[string]any{"index": idx, "position": 0}, nil)
+			if err := c.postJSON(cfg, "/api/player/play", map[string]any{"index": idx, "position": 0}, nil); err == nil {
+				c.ep.WaitNextPlaybackStart(prevSeq, 15*time.Second)
+			}
 			return true
 		}
 	}

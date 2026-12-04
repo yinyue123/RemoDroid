@@ -333,7 +333,7 @@ func (s *HFPServer) handleATCommand(mac, cmd string, send func(...string)) {
 			}
 			select {
 			case <-done:
-			case <-time.After(8 * time.Second):
+			case <-time.After(18 * time.Second):
 			}
 			s.mu.Lock()
 			s.callState = 0 // active
