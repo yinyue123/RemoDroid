@@ -320,7 +320,15 @@ def main():
             name = res.get("name") or cid
             songs_obj = res.get("songs") or {}
             tracks = [t for t in (normalize_track(x) for x in (songs_obj.get("results") or [])) if t]
-            # If artist has a songs browseId (e.g. top songs playlist), optionally expand
+            songs_browse_id = songs_obj.get("browseId")
+            if songs_browse_id:
+                try:
+                    full_pl = ytm.get_playlist(songs_browse_id, limit=50)
+                    full_tracks = [t for t in (normalize_track(x) for x in (full_pl.get("tracks") or [])) if t]
+                    if full_tracks:
+                        tracks = full_tracks
+                except Exception:
+                    pass
             albums_obj = res.get("albums") or {}
             albums = []
             for a in (albums_obj.get("results") or []):
