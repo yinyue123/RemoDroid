@@ -345,9 +345,16 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 
 	case "error":
 		log.Printf("hub: device %s reported error: %s", devID, msg.Message)
+		devName := dc.info.Name
 		if h.target == devID {
 			h.status = "paused"
 			h.broadcastLocked()
+		}
+		errMsg := map[string]any{"type": "error", "device": devName, "message": msg.Message}
+		for wc := range h.webClients {
+			go func(c *webClient) {
+				_ = c.sendJSON(errMsg)
+			}(wc)
 		}
 		h.mu.Unlock()
 		return

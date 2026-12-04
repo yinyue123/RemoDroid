@@ -55,10 +55,12 @@
   button.btn.sm { padding: 5px 10px; font-size: 12px; }
 
   .notice {
+    position: sticky; top: 60px; z-index: 25;
     padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 13px;
     background: #1b2230; border: 1px solid #2b364d; display: none;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.45);
   }
-  .notice.err { background: #2d171c; border-color: #6b2430; color: #fda4af; }
+  .notice.err { background: #3b131b; border-color: #ef4444; color: #fecdd3; font-weight: 500; }
 
   .track-list { display: flex; flex-direction: column; gap: 6px; }
   .track {
@@ -820,6 +822,8 @@ function connectWS() {
       if (msg.type === 'state' && msg.state) {
         state = msg.state;
         syncAudioWithState();
+      } else if (msg.type === 'error' && msg.message) {
+        showNotice((msg.device || 'F50') + ' Error: ' + msg.message, true);
       }
     } catch {}
   };
