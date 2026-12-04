@@ -228,6 +228,8 @@ def main():
             ytm = load_ytm(headers_path)
             if pid == "LM":
                 res = ytm.get_liked_songs(limit=limit)
+            elif pid.startswith("RD"):
+                res = ytm.get_watch_playlist(playlistId=pid, limit=limit)
             else:
                 res = ytm.get_playlist(pid, limit=limit)
             tracks = [t for t in (normalize_track(x) for x in (res.get("tracks") or [])) if t]
