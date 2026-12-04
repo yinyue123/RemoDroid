@@ -1,0 +1,13 @@
+{
+	"admin/services/bluetooth": {
+		"title": "Bluetooth",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "f50-bt"
+		},
+		"depends": {
+			"acl": [ "luci-app-f50-bt" ]
+		}
+	}
+}

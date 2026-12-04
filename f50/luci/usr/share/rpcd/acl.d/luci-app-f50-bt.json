@@ -1,0 +1,26 @@
+{
+	"luci-app-f50-bt": {
+		"description": "Manage F50 Bluetooth audio connections",
+		"read": {
+			"ubus": {
+				"f50bt": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"f50bt": [
+					"power",
+					"scan",
+					"pair",
+					"connect",
+					"disconnect",
+					"remove",
+					"clear",
+					"autoconnect",
+					"volume",
+					"test_audio"
+				]
+			}
+		}
+	}
+}

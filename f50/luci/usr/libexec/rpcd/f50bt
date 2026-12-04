@@ -1,0 +1,65 @@
+#!/bin/sh
+
+BASE="http://127.0.0.1:8088"
+
+case "$1" in
+	list)
+		cat <<'EOF'
+{
+	"status": {},
+	"power": { "on": true },
+	"scan": { "on": true },
+	"pair": { "mac": "str" },
+	"connect": { "mac": "str" },
+	"disconnect": { "mac": "str" },
+	"remove": { "mac": "str" },
+	"clear": {},
+	"autoconnect": { "mac": "str" },
+	"volume": { "volume": 80 },
+	"test_audio": {}
+}
+EOF
+		;;
+	call)
+		read -r input
+		[ -n "$input" ] || input="{}"
+		case "$2" in
+			status)
+				curl -sS --max-time 10 "$BASE/api/status" || echo '{"error":"f50-bt daemon unavailable"}'
+				;;
+			power)
+				curl -sS --max-time 10 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/adapter/power" || echo '{"error":"request failed"}'
+				;;
+			scan)
+				curl -sS --max-time 10 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/scan" || echo '{"error":"request failed"}'
+				;;
+			pair)
+				curl -sS --max-time 60 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/device/pair" || echo '{"error":"request failed"}'
+				;;
+			connect)
+				curl -sS --max-time 30 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/device/connect" || echo '{"error":"request failed"}'
+				;;
+			disconnect)
+				curl -sS --max-time 15 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/device/disconnect" || echo '{"error":"request failed"}'
+				;;
+			remove)
+				curl -sS --max-time 15 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/device/remove" || echo '{"error":"request failed"}'
+				;;
+			clear)
+				curl -sS --max-time 30 -X POST -H "Content-Type: application/json" -d "{}" "$BASE/api/devices/clear" || echo '{"error":"request failed"}'
+				;;
+			autoconnect)
+				curl -sS --max-time 10 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/device/autoconnect" || echo '{"error":"request failed"}'
+				;;
+			volume)
+				curl -sS --max-time 10 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/audio/volume" || echo '{"error":"request failed"}'
+				;;
+			test_audio)
+				curl -sS --max-time 20 -X POST -H "Content-Type: application/json" -d "{}" "$BASE/api/audio/test" || echo '{"error":"request failed"}'
+				;;
+			*)
+				echo '{"error":"unknown method"}'
+				;;
+		esac
+		;;
+esac
