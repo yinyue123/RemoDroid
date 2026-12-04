@@ -136,6 +136,24 @@ func (m *Manager) Prefetch(videoID string) {
 }
 
 func (m *Manager) download(videoID string) (string, error) {
+	// Try without cookies first (avoids YouTube web-cookie PO-token format restrictions);
+	// fall back to cookies if needed (e.g. age-restricted or private tracks).
+	path, err := m.downloadAttempt(videoID, false)
+	if err == nil {
+		return path, nil
+	}
+	if m.cookiesPath != "" {
+		if _, statErr := os.Stat(m.cookiesPath); statErr == nil {
+			log.Printf("cache: anonymous download %s failed (%v); retrying with cookies", videoID, err)
+			if path2, err2 := m.downloadAttempt(videoID, true); err2 == nil {
+				return path2, nil
+			}
+		}
+	}
+	return "", err
+}
+
+func (m *Manager) downloadAttempt(videoID string, useCookies bool) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -145,17 +163,16 @@ func (m *Manager) download(videoID string) (string, error) {
 
 	args := []string{
 		"--js-runtimes", "node",
+		"--remote-components", "ejs:github",
 		"--no-playlist",
 		"--no-warnings",
 		"--no-part",
-		"-f", "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
+		"-f", "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
 		"-o", outTmpl,
 		url,
 	}
-	if m.cookiesPath != "" {
-		if _, err := os.Stat(m.cookiesPath); err == nil {
-			args = append([]string{"--cookies", m.cookiesPath}, args...)
-		}
+	if useCookies && m.cookiesPath != "" {
+		args = append([]string{"--cookies", m.cookiesPath}, args...)
 	}
 
 	var stderr bytes.Buffer
