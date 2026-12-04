@@ -8,11 +8,10 @@
  *
  * The service starts a helper, as SYSTEM, in every active session and again after it ends or the
  * session changes. The helper takes the agent's events on \\.\pipe\RemoDroidInput-<session> and
- * injects them; only programs in its own session can connect. It injects on the normal desktop, or,
- * while the session is locked, on the secure desktop of the lock screen, which it also shows the agent
- * on \\.\pipe\RemoDroidScreen-<session> (inputpipe.h): so a locked computer can be unlocked from the
- * viewer, with its password. An unlocked session's secure desktop, a UAC prompt, stays out of reach:
- * nothing can answer UAC through it. */
+ * injects them; only programs in its own session can connect. It follows the active input desktop
+ * (the normal desktop, or a secure desktop such as the lock screen or a UAC prompt), and while a
+ * secure desktop is active it also shows it to the agent on \\.\pipe\RemoDroidScreen-<session>
+ * (inputpipe.h). */
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -76,30 +75,45 @@ static void say(const wchar_t *fmt, ...)
 
 /* ---------------- the helper (SYSTEM, in a user's session) ---------------- */
 
-/* This thread onto the desktop that takes the input: the lock screen's while the session is locked, else
- * the normal one. Looked at again every 250 ms. */
+/* This thread onto whichever desktop currently takes input (normal Default, or secure desktop such as
+ * the lock screen or a UAC prompt). Looked at again every 100 ms. */
 typedef struct {
     HDESK cur;
-    int locked;
+    wchar_t name[64];
+    int secure;
     ULONGLONG at;
 } follow_t;
 
 static void follow(follow_t *f)
 {
     ULONGLONG now = GetTickCount64();
-    if (f->cur && now - f->at < 250)
+    if (f->cur && now - f->at < 100)
         return;
     f->at = now;
-    int locked = ri_session_locked();
-    if (f->cur && locked == f->locked && !locked)
+    HDESK d = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+    if (!d) {
+        if (!f->cur)
+            d = OpenDesktopW(L"Default", 0, FALSE, GENERIC_ALL);
+        if (!d)
+            return;
+    }
+    wchar_t name[64] = L"";
+    DWORD need = 0;
+    GetUserObjectInformationW(d, UOI_NAME, name, sizeof name, &need);
+    int secure = (name[0] && _wcsicmp(name, L"Default") != 0) || ri_session_locked();
+    if (f->cur && !secure && wcscmp(name, f->name) == 0) {
+        f->secure = 0;
+        CloseDesktop(d);
         return;
-    HDESK d = locked ? OpenInputDesktop(0, FALSE, GENERIC_ALL) : OpenDesktopW(L"Default", 0, FALSE, GENERIC_ALL);
-    if (d && SetThreadDesktop(d)) {
+    }
+    if (SetThreadDesktop(d)) {
         if (f->cur)
             CloseDesktop(f->cur);
         f->cur = d;
-        f->locked = locked;
-    } else if (d) {
+        wcsncpy(f->name, name, 63);
+        f->name[63] = 0;
+        f->secure = secure;
+    } else {
         CloseDesktop(d);
     }
 }
@@ -136,8 +150,8 @@ static DWORD WINAPI serve(LPVOID arg)
     return 0;
 }
 
-/* The lock screen's picture: for each request, while the session is locked, the pixels of the input
- * desktop (GDI: the secure desktop has no duplication for us); else "not locked". */
+/* The secure desktop's picture: for each request, while on a secure desktop (lock screen or UAC),
+ * the pixels of the input desktop (GDI: the secure desktop has no duplication for us); else locked = 0. */
 static int put_all(HANDLE p, const void *b, DWORD n)
 {
     DWORD w;
@@ -161,7 +175,7 @@ static DWORD WINAPI serve_screen(LPVOID arg)
         rs_reply_t r = { 0 };
         fw.at = 0;
         follow(&fw);
-        if (fw.locked && q.w > 0 && q.h > 0 && (int64_t)q.w * q.h <= RS_MAX_PIXELS) {
+        if (fw.secure && q.w > 0 && q.h > 0 && (int64_t)q.w * q.h <= RS_MAX_PIXELS) {
             if (q.w != bw || q.h != bh) {
                 if (bmp)
                     DeleteObject(bmp);

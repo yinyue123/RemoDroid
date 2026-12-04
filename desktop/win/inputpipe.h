@@ -27,10 +27,10 @@ typedef struct {
     double x, y;
 } ri_msg_t; /* 32 bytes, the same on both sides of the pipe (one machine) */
 
-/* The lock screen. A locked session shows it on the secure desktop, which the agent can neither capture
- * nor type into; the helper can. While the session is locked, and only then, it injects there, and on
- * this second pipe answers each request with a picture of it (else "not locked": the agent's own capture
- * is the one to use). An unlocked session's secure desktop (a UAC prompt) stays out of reach. */
+/* The secure desktop (lock screen, boot logon screen, UAC prompts). The agent can neither capture
+ * nor inject into it; the helper can. While a secure desktop is active, the helper follows the input
+ * desktop to inject there, and on this second pipe answers each request with a picture of it (else
+ * locked = 0: the agent's own capture is the one to use). */
 #define RS_PIPE_FMT L"\\\\.\\pipe\\RemoDroidScreen-%lu" /* + the session id */
 #define RS_MAX_PIXELS (8192 * 8192)
 

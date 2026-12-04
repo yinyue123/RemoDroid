@@ -6,8 +6,8 @@
  * duplication now and then hands over a frame caught mid-composition: thin
  * bright lines across a playing video that the screen never shows. GDI copies
  * the finished picture, so it is used there ([video] capture = auto | dxgi | gdi).
- * A locked session's lock screen is on the secure desktop, out of this
- * process's reach: while locked, the pictures come from the RemoDroidInput
+ * A secure desktop (lock screen, logon screen, or a UAC prompt) is out of this
+ * process's reach: while one is active, the pictures come from the RemoDroidInput
  * helper, if it is installed (inputpipe.h). */
 #define COBJMACROS
 #include "plat.h"
@@ -264,19 +264,6 @@ static int dxgi_next(dsk_capture_t *c, dsk_frame_t *f, int timeout_ms)
 
 /* ---------------- GDI ---------------- */
 
-static int gdi_open(dsk_capture_t *c)
-{
-    c->sdc = GetDC(NULL);
-    c->mdc = CreateCompatibleDC(c->sdc);
-    BITMAPINFO bi = { .bmiHeader = { .biSize = sizeof bi.bmiHeader, .biWidth = c->w, .biHeight = -c->h, .biPlanes = 1,
-                                     .biBitCount = 32, .biCompression = BI_RGB } };
-    c->bmp = CreateDIBSection(c->sdc, &bi, DIB_RGB_COLORS, (void **)&c->bits, NULL, 0);
-    if (!c->bmp)
-        return -1;
-    c->old = SelectObject(c->mdc, c->bmp);
-    return 0;
-}
-
 static void gdi_close(dsk_capture_t *c)
 {
     if (c->mdc) {
@@ -288,6 +275,30 @@ static void gdi_close(dsk_capture_t *c)
         DeleteObject(c->bmp);
     if (c->sdc)
         ReleaseDC(NULL, c->sdc);
+    c->mdc = NULL;
+    c->old = NULL;
+    c->bmp = NULL;
+    c->sdc = NULL;
+}
+
+static int gdi_open(dsk_capture_t *c)
+{
+    c->sdc = GetDC(NULL);
+    c->mdc = CreateCompatibleDC(c->sdc);
+    BITMAPINFO bi = { .bmiHeader = { .biSize = sizeof bi.bmiHeader, .biWidth = c->w, .biHeight = -c->h, .biPlanes = 1,
+                                     .biBitCount = 32, .biCompression = BI_RGB } };
+    c->bmp = CreateDIBSection(c->sdc, &bi, DIB_RGB_COLORS, (void **)&c->bits, NULL, 0);
+    if (!c->bmp) {
+        gdi_close(c);
+        return -1;
+    }
+    c->old = SelectObject(c->mdc, c->bmp);
+    /* verify the desktop is actually readable (BitBlt fails on a secure desktop such as UAC or lock screen) */
+    if (!BitBlt(c->mdc, 0, 0, 1, 1, c->sdc, c->x, c->y, SRCCOPY)) {
+        gdi_close(c);
+        return -1;
+    }
+    return 0;
 }
 
 static int gdi_next(dsk_capture_t *c, dsk_frame_t *f, int timeout_ms)
@@ -368,7 +379,7 @@ static int lock_next(dsk_capture_t *c, dsk_frame_t *f, int timeout_ms)
     DWORD n;
     int talked = WriteFile(c->lock, &q, sizeof q, &n, NULL) && n == sizeof q && get_all(c->lock, &r, sizeof r) == 0;
     if (!talked || !r.locked || r.w != c->w || r.h != c->h || get_all(c->lock, c->clean, (DWORD)c->w * c->h * 4) < 0) {
-        LOGI("capture: %s", talked && !r.locked ? "unlocked" : "the lock screen helper went away");
+        LOGI("capture: %s", talked && !r.locked ? "back on normal desktop" : "the secure desktop helper went away");
         CloseHandle(c->lock);
         c->lock = NULL;
         return -1;
@@ -431,8 +442,8 @@ dsk_capture_t *dsk_capture_open(const dsk_screen_t *s, char *err, size_t cap)
         LOGI("capture: GDI %dx%d at %d,%d (%s)", c->w, c->h, c->x, c->y, why);
         return c;
     }
-    if (ri_session_locked() && (c->lock = lock_open()) != NULL) {
-        LOGI("capture: lock/logon screen %dx%d at %d,%d through the RemoDroidInput helper", c->w, c->h, c->x, c->y);
+    if ((c->lock = lock_open()) != NULL) {
+        LOGI("capture: secure desktop %dx%d at %d,%d through the RemoDroidInput helper", c->w, c->h, c->x, c->y);
         return c;
     }
     snprintf(err, cap, "%s; GDI capture failed too", why);
