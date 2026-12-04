@@ -356,6 +356,16 @@ func (ep *Endpoint) PlayTone(kind string) {
 	}
 }
 
+// PlayHTTPStream streams an authenticated HTTP/HTTPS audio stream over A2DP.
+func (ep *Endpoint) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
+	return ep.streamer.PlayHTTPStream(streamURL, bearerToken)
+}
+
+// ElapsedSec returns elapsed seconds of the current stream.
+func (ep *Endpoint) ElapsedSec() int {
+	return ep.streamer.ElapsedSec()
+}
+
 // Stop stops any active audio stream.
 func (ep *Endpoint) Stop() {
 	ep.streamer.Stop()

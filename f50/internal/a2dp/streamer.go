@@ -7,9 +7,11 @@ import (
 	"io"
 	"log"
 	"math"
+	"net/http"
 	"os/exec"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,10 +28,11 @@ const (
 
 // Streamer acquires the BlueZ MediaTransport1 socket and streams ffmpeg SBC frames wrapped in RTP.
 type Streamer struct {
-	ep        *Endpoint
-	mu        sync.Mutex
-	cancel    context.CancelFunc
-	streaming bool
+	ep         *Endpoint
+	mu         sync.Mutex
+	cancel     context.CancelFunc
+	streaming  bool
+	elapsedSec atomic.Int64
 }
 
 func NewStreamer(ep *Endpoint) *Streamer {
@@ -40,6 +43,10 @@ func (s *Streamer) IsStreaming() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.streaming
+}
+
+func (s *Streamer) ElapsedSec() int {
+	return int(s.elapsedSec.Load())
 }
 
 func (s *Streamer) Stop() {
@@ -127,12 +134,88 @@ func (s *Streamer) PlayInput(input string) error {
 	return s.streamFFmpeg(args)
 }
 
+// PlayHTTPStream fetches an HTTP/HTTPS audio stream using Go's net/http (so HTTPS & Bearer auth
+// work regardless of whether OpenWrt ffmpeg has TLS compiled in) and pipes it into ffmpeg -> SBC -> A2DP.
+// Returns (completedNaturally, err).
+func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
+	_, _, sampleRate, _, volume, err := s.ep.transportInfo()
+	if err != nil {
+		return false, err
+	}
+	s.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	s.cancel = cancel
+	s.streaming = true
+	s.mu.Unlock()
+	s.elapsedSec.Store(0)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
+	if err != nil {
+		cancel()
+		s.clearStreaming()
+		return false, err
+	}
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+
+	httpClient := &http.Client{Timeout: 0}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		cancel()
+		s.clearStreaming()
+		return false, fmt.Errorf("fetch stream: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		cancel()
+		s.clearStreaming()
+		return false, fmt.Errorf("stream HTTP %d", resp.StatusCode)
+	}
+
+	volGain := float64(volume) / 100.0
+	args := []string{
+		"-hide_banner", "-loglevel", "error",
+		"-i", "pipe:0",
+		"-vn",
+		"-af", fmt.Sprintf("volume=%.3f", volGain),
+		"-f", "sbc", "-c:a", "sbc",
+		"-ar", strconv.Itoa(sampleRate),
+		"-ac", "2",
+		"-b:a", "328k",
+		"pipe:1",
+	}
+	return s.streamFFmpegWithContext(ctx, cancel, args, resp.Body)
+}
+
+func (s *Streamer) clearStreaming() {
+	s.mu.Lock()
+	s.streaming = false
+	s.cancel = nil
+	s.mu.Unlock()
+}
+
 func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
 	s.Stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	s.cancel = cancel
+	s.streaming = true
+	s.mu.Unlock()
+	s.elapsedSec.Store(0)
+	_, err := s.streamFFmpegWithContext(ctx, cancel, ffmpegArgs, nil)
+	return err
+}
+
+func (s *Streamer) streamFFmpegWithContext(ctx context.Context, cancel context.CancelFunc, ffmpegArgs []string, stdin io.Reader) (bool, error) {
+	defer cancel()
 
 	conn, tPath, sampleRate, _, _, err := s.ep.transportInfo()
 	if err != nil {
-		return err
+		s.clearStreaming()
+		return false, err
 	}
 
 	// Acquire the BlueZ MediaTransport1 L2CAP socket FD.
@@ -140,33 +223,27 @@ func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
 	var fd dbus.UnixFD
 	var readMTU, writeMTU uint16
 	if err := obj.Call("org.bluez.MediaTransport1.Acquire", 0).Store(&fd, &readMTU, &writeMTU); err != nil {
-		return fmt.Errorf("acquire A2DP transport: %w", err)
+		s.clearStreaming()
+		return false, fmt.Errorf("acquire A2DP transport: %w", err)
 	}
 	rawFD := int(fd)
 
 	defer func() {
 		_ = syscall.Close(rawFD)
 		_ = obj.Call("org.bluez.MediaTransport1.Release", 0).Err
-		s.mu.Lock()
-		s.streaming = false
-		s.cancel = nil
-		s.mu.Unlock()
+		s.clearStreaming()
 	}()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	s.mu.Lock()
-	s.cancel = cancel
-	s.streaming = true
-	s.mu.Unlock()
-	defer cancel()
-
 	cmd := exec.CommandContext(ctx, "ffmpeg", ffmpegArgs...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("ffmpeg stdout pipe: %w", err)
+		return false, fmt.Errorf("ffmpeg stdout pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start ffmpeg: %w", err)
+		return false, fmt.Errorf("start ffmpeg: %w", err)
 	}
 	defer func() {
 		_ = cmd.Process.Kill()
@@ -230,6 +307,7 @@ func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
 		seq++
 		rtpTimestamp += pktSamples
 		totalSamples += int64(pktSamples)
+		s.elapsedSec.Store(totalSamples / int64(sampleRate))
 		pktFrames = pktFrames[:0]
 		frameCount = 0
 		pktSamples = 0
@@ -239,7 +317,7 @@ func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return false, nil
 		default:
 		}
 
@@ -248,12 +326,18 @@ func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
 			if err == io.EOF {
 				break
 			}
-			return err
+			if ctx.Err() != nil {
+				return false, nil
+			}
+			return false, err
 		}
 
 		if frameCount > 0 && (len(pktFrames)+len(frame) > maxPayload || frameCount >= maxSBCFramesPkt) {
 			if err := flushPacket(); err != nil {
-				return err
+				if ctx.Err() != nil {
+					return false, nil
+				}
+				return false, err
 			}
 		}
 		pktFrames = append(pktFrames, frame...)
@@ -264,7 +348,7 @@ func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
 	if err := flushPacket(); err != nil {
 		log.Printf("a2dp: final flush error: %v", err)
 	}
-	return nil
+	return ctx.Err() == nil && totalSamples > 0, nil
 }
 
 // readSBCFrame reads one complete SBC frame starting at syncword 0x9C and returns (frameBytes, samplesPerFrame).

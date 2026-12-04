@@ -20,7 +20,8 @@
 					"volume",
 					"test_audio",
 					"set_hotspot",
-					"set_network_mode"
+					"set_network_mode",
+					"set_hqnode"
 				]
 			}
 		}

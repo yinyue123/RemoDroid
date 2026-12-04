@@ -79,11 +79,18 @@ var callSetNetworkMode = rpc.declare({
 	params: [ 'mode' ]
 });
 
+var callSetHQNode = rpc.declare({
+	object: 'f50bt',
+	method: 'set_hqnode',
+	params: [ 'enabled', 'server_url', 'token' ]
+});
+
 return view.extend({
 	busy: false,
 	lastState: null,
 	showUnnamed: false,
 	hotspotLoaded: false,
+	hqnodeLoaded: false,
 
 	isUnnamed: function(d) {
 		if (!d.name) return true;
@@ -240,6 +247,33 @@ return view.extend({
 			if (passInput) passInput.value = net.hotspot.password || '';
 			if (bandSelect) bandSelect.value = net.hotspot.band || 'auto';
 			this.hotspotLoaded = true;
+		}
+
+		// HQNode YouTube Music section
+		var hq = st.hqnode || {};
+		var hqStatusEl = document.getElementById('f50bt-hq-status');
+		var hqEnInput = document.getElementById('f50bt-hq-enabled');
+		var hqUrlInput = document.getElementById('f50bt-hq-url');
+		var hqTokInput = document.getElementById('f50bt-hq-token');
+		if (hqStatusEl) {
+			if (!hq.enabled) {
+				hqStatusEl.textContent = 'Disabled';
+				hqStatusEl.style.color = '';
+			} else if (hq.connected) {
+				var txt = 'Connected (' + (hq.server_url || '') + ')';
+				if (hq.title) txt += ' · ' + (hq.play_status || 'idle') + ': ' + hq.title;
+				hqStatusEl.textContent = txt;
+				hqStatusEl.style.color = '#5cb85c';
+			} else {
+				hqStatusEl.textContent = 'Disconnected' + (hq.last_error ? ' (' + hq.last_error + ')' : ' (reconnecting...)');
+				hqStatusEl.style.color = '#f0ad4e';
+			}
+		}
+		if (!this.hqnodeLoaded && st.hqnode) {
+			if (hqEnInput) hqEnInput.checked = !!hq.enabled;
+			if (hqUrlInput) hqUrlInput.value = hq.server_url || '';
+			if (hqTokInput) hqTokInput.placeholder = hq.has_token ? 'Saved (leave blank to keep)' : 'HQNode access token';
+			this.hqnodeLoaded = true;
 		}
 
 		// Devices table
@@ -500,6 +534,57 @@ return view.extend({
 								'Switching to Phone Hotspot (1002)... F50 Wi-Fi AP will pause while connected.');
 						}
 					}, 'Switch to Phone Hotspot (1002)')
+				])
+			]),
+
+			E('div', { 'class': 'cbi-section' }, [
+				E('h3', {}, 'YouTube Music (HQNode Cast Receiver)'),
+				E('div', { 'class': 'cbi-section-descr', 'style': 'margin-bottom:10px;' },
+					'Connect F50 outbound to your HQNode server so you can cast YouTube Music directly from the web player to your car Bluetooth speakers.'),
+				E('div', { 'class': 'table' }, [
+					E('div', { 'class': 'tr' }, [
+						E('div', { 'class': 'td left', 'style': 'width:30%' }, 'Connection Status'),
+						E('div', { 'class': 'td left' }, E('strong', { 'id': 'f50bt-hq-status' }, 'Loading...'))
+					]),
+					E('div', { 'class': 'tr' }, [
+						E('div', { 'class': 'td left' }, 'Enable HQNode'),
+						E('div', { 'class': 'td left' }, E('label', {}, [
+							E('input', { 'id': 'f50bt-hq-enabled', 'type': 'checkbox', 'style': 'margin-right:6px;' }),
+							'Auto-connect to HQNode server'
+						]))
+					]),
+					E('div', { 'class': 'tr' }, [
+						E('div', { 'class': 'td left' }, 'Server URL'),
+						E('div', { 'class': 'td left' }, E('input', {
+							'id': 'f50bt-hq-url',
+							'type': 'text',
+							'class': 'cbi-input-text',
+							'placeholder': 'https://music.11100.top',
+							'style': 'max-width:300px;width:100%;'
+						}))
+					]),
+					E('div', { 'class': 'tr' }, [
+						E('div', { 'class': 'td left' }, 'Access Token'),
+						E('div', { 'class': 'td left' }, E('input', {
+							'id': 'f50bt-hq-token',
+							'type': 'password',
+							'class': 'cbi-input-text',
+							'placeholder': 'HQNode access token',
+							'style': 'max-width:300px;width:100%;'
+						}))
+					])
+				]),
+				E('div', { 'style': 'margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;' }, [
+					E('button', {
+						'class': 'btn cbi-button cbi-button-save',
+						'click': function() {
+							var en = !!(document.getElementById('f50bt-hq-enabled') || {}).checked;
+							var u = (document.getElementById('f50bt-hq-url') || {}).value || '';
+							var tok = (document.getElementById('f50bt-hq-token') || {}).value || '';
+							self.runAction(function() { return callSetHQNode(en, u, tok); },
+								'Saving HQNode settings and reconnecting...');
+						}
+					}, 'Save & Connect')
 				])
 			]),
 

@@ -18,7 +18,8 @@ case "$1" in
 	"volume": { "volume": 80 },
 	"test_audio": {},
 	"set_hotspot": { "ssid": "str", "password": "str", "band": "str" },
-	"set_network_mode": { "mode": "str" }
+	"set_network_mode": { "mode": "str" },
+	"set_hqnode": { "enabled": true, "server_url": "str", "token": "str" }
 }
 EOF
 		;;
@@ -64,6 +65,9 @@ EOF
 				;;
 			set_network_mode)
 				curl -sS --max-time 10 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/network/mode" || echo '{"error":"request failed"}'
+				;;
+			set_hqnode)
+				curl -sS --max-time 10 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/hqnode/config" || echo '{"error":"request failed"}'
 				;;
 			*)
 				echo '{"error":"unknown method"}'

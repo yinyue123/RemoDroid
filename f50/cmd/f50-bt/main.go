@@ -10,6 +10,7 @@ import (
 
 	"f50-bt/internal/a2dp"
 	"f50-bt/internal/bluetooth"
+	"f50-bt/internal/hqclient"
 	"f50-bt/internal/netmode"
 	"f50-bt/internal/phone"
 )
@@ -28,6 +29,7 @@ type StatusResponse struct {
 	Audio          AudioResponse          `json:"audio"`
 	Phone          phone.HFPStatus        `json:"phone"`
 	Network        netmode.Status         `json:"network"`
+	HQNode         hqclient.Status        `json:"hqnode"`
 	AutoConnectMAC string                 `json:"auto_connect_mac"`
 	AgentNotice    string                 `json:"agent_notice"`
 	Scanning       bool                   `json:"scanning"`
@@ -46,6 +48,7 @@ func main() {
 	ep := a2dp.NewEndpoint()
 	bt := bluetooth.NewManager()
 	netMgr := netmode.NewManager(bt.SetNotice)
+	hqCli := hqclient.NewClient(ep, netMgr.Mode, bt.SetNotice)
 	pbapSrv := phone.NewPBAPServer()
 
 	var hfpSrv *phone.HFPServer
@@ -57,12 +60,14 @@ func main() {
 				if err := netMgr.SwitchToCellular("dial 1001"); err != nil {
 					ep.PlayTone("error")
 				} else {
+					hqCli.Reconnect()
 					ep.PlayTone("cellular")
 				}
 			case "1002":
 				if err := netMgr.SwitchToHotspot("dial 1002"); err != nil {
 					ep.PlayTone("error")
 				} else {
+					hqCli.Reconnect()
 					ep.PlayTone("hotspot")
 				}
 			default:
@@ -73,12 +78,14 @@ func main() {
 			bt.SetNotice("Car phone link connected (" + mac + ")")
 		},
 		func(mac string) {
+			hqCli.OnBluetoothDisconnected()
 			log.Printf("main: HFP disconnected from %s; checking auto-revert to AP & Cellular", mac)
 			time.Sleep(4 * time.Second)
 			_, stillConn, _, _ := hfpSrv.Status()
 			if !stillConn && netMgr.Mode() != netmode.ModeCellular {
 				log.Printf("main: Bluetooth still disconnected; reverting to Cellular & AP")
 				_ = netMgr.SwitchToCellular("bluetooth disconnected")
+				hqCli.Reconnect()
 			}
 		},
 	)
@@ -116,6 +123,7 @@ func main() {
 				PBAPSynced: pbapSynced,
 			},
 			Network:        netMgr.Status(),
+			HQNode:         hqCli.Status(),
 			AutoConnectMAC: bt.GetAutoConnect(),
 			AgentNotice:    bt.GetNotice(),
 			Scanning:       bt.IsScanning() || adapter.Discovering,
@@ -294,6 +302,7 @@ func main() {
 				if err := netMgr.SwitchToHotspot("web UI"); err != nil {
 					ep.PlayTone("error")
 				} else {
+					hqCli.Reconnect()
 					ep.PlayTone("hotspot")
 				}
 			}()
@@ -304,6 +313,7 @@ func main() {
 				if err := netMgr.SwitchToCellular("web UI"); err != nil {
 					ep.PlayTone("error")
 				} else {
+					hqCli.Reconnect()
 					ep.PlayTone("cellular")
 				}
 			}()
@@ -311,6 +321,19 @@ func main() {
 		default:
 			writeJSON(w, 400, map[string]string{"error": "invalid mode (use cellular or hotspot)"})
 		}
+	})
+
+	mux.HandleFunc("/api/hqnode/config", func(w http.ResponseWriter, r *http.Request) {
+		var cfg hqclient.Config
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		if err := hqCli.SaveConfig(cfg); err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 
 	log.Printf("f50-bt daemon listening on %s", *addr)
