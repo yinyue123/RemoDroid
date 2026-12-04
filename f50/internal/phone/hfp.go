@@ -71,6 +71,9 @@ type HFPServer struct {
 	deviceMAC    string
 	activeFile   *os.File
 	lastDialed   string
+	callActive   bool
+	callState    int // 2=dialing, 0=active
+	callNumber   string
 	onDial       func(mac, number string)
 	onConnect    func(mac string)
 	onDisconnect func(mac string)
@@ -288,7 +291,16 @@ func (s *HFPServer) handleATCommand(mac, cmd string, send func(...string)) {
 		send(`+CNUM: ,"1001",129,,4`, "OK")
 
 	case strings.HasPrefix(upper, "AT+CLCC"):
-		send("OK")
+		s.mu.Lock()
+		active := s.callActive
+		st := s.callState
+		num := s.callNumber
+		s.mu.Unlock()
+		if active && num != "" {
+			send(fmt.Sprintf(`+CLCC: 1,0,%d,0,0,"%s",129`, st, num), "OK")
+		} else {
+			send("OK")
+		}
 
 	case strings.HasPrefix(upper, "ATD"):
 		// Dial command: ATD1002; or ATD>1;
@@ -300,10 +312,13 @@ func (s *HFPServer) handleATCommand(mac, cmd string, send func(...string)) {
 
 		s.mu.Lock()
 		s.lastDialed = num
+		s.callActive = true
+		s.callState = 2 // dialing
+		s.callNumber = num
 		s.mu.Unlock()
 
-		// Signal outgoing call; wait briefly for onDial (so Calls/och.vcf can be updated before hangup),
-		// then cycle active -> ended so Tesla automatically refreshes its Recent Calls list via PBAP!
+		// Signal outgoing call; wait for onDial (up to 8s so Calls/och.vcf is updated before hangup),
+		// report real +CLCC active call, then end call so Tesla automatically re-fetches och.vcf!
 		send("OK")
 		send("+CIEV: 3,2")
 		go func() {
@@ -318,11 +333,18 @@ func (s *HFPServer) handleATCommand(mac, cmd string, send func(...string)) {
 			}
 			select {
 			case <-done:
-			case <-time.After(4 * time.Second):
+			case <-time.After(8 * time.Second):
 			}
+			s.mu.Lock()
+			s.callState = 0 // active
+			s.mu.Unlock()
 			send("+CIEV: 2,1")
 			send("+CIEV: 3,0")
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(350 * time.Millisecond)
+			s.mu.Lock()
+			s.callActive = false
+			s.callNumber = ""
+			s.mu.Unlock()
 			send("+CIEV: 2,0")
 		}()
 
