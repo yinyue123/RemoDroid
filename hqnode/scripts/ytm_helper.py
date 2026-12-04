@@ -243,6 +243,108 @@ def main():
             print(json.dumps({"tracks": tracks}, ensure_ascii=False))
             return
 
+        if cmd == "albums":
+            limit = int(sys.argv[2]) if len(sys.argv) > 2 else 60
+            if not os.path.exists(headers_path):
+                raise RuntimeError("Cookies not configured.")
+            ytm = YTMusic(headers_path)
+            raw = ytm.get_library_albums(limit=limit)
+            albums = []
+            for a in raw:
+                bid = a.get("browseId")
+                if not bid:
+                    continue
+                artists = [x.get("name", "") for x in (a.get("artists") or []) if isinstance(x, dict) and x.get("name")]
+                albums.append({
+                    "id": bid,
+                    "title": a.get("title") or bid,
+                    "artist": ", ".join(artists),
+                    "year": str(a.get("year") or ""),
+                    "thumbnail": pick_thumbnail(a),
+                })
+            print(json.dumps({"albums": albums}, ensure_ascii=False))
+            return
+
+        if cmd == "album":
+            bid = sys.argv[2] if len(sys.argv) > 2 else ""
+            ytm = load_ytm(headers_path)
+            res = ytm.get_album(bid)
+            album_title = res.get("title") or bid
+            album_thumb = pick_thumbnail(res)
+            tracks = []
+            for t in (res.get("tracks") or []):
+                nt = normalize_track(t)
+                if nt:
+                    if not nt["album"]:
+                        nt["album"] = album_title
+                    if not nt["thumbnail"]:
+                        nt["thumbnail"] = album_thumb
+                    tracks.append(nt)
+            print(json.dumps({"id": bid, "title": album_title, "thumbnail": album_thumb, "tracks": tracks}, ensure_ascii=False))
+            return
+
+        if cmd == "artists":
+            limit = int(sys.argv[2]) if len(sys.argv) > 2 else 60
+            if not os.path.exists(headers_path):
+                raise RuntimeError("Cookies not configured.")
+            ytm = YTMusic(headers_path)
+            seen = set()
+            artists = []
+            for fn in (ytm.get_library_subscriptions, ytm.get_library_artists):
+                try:
+                    raw = fn(limit=limit) or []
+                except Exception:
+                    raw = []
+                for a in raw:
+                    bid = a.get("browseId")
+                    if not bid or bid in seen:
+                        continue
+                    seen.add(bid)
+                    artists.append({
+                        "id": bid,
+                        "name": a.get("artist") or a.get("name") or bid,
+                        "subscribers": str(a.get("subscribers") or ""),
+                        "thumbnail": pick_thumbnail(a),
+                    })
+            print(json.dumps({"artists": artists}, ensure_ascii=False))
+            return
+
+        if cmd == "artist":
+            cid = sys.argv[2] if len(sys.argv) > 2 else ""
+            if cid.startswith("MPLA"):
+                cid = cid[4:]
+            ytm = load_ytm(headers_path)
+            res = ytm.get_artist(cid)
+            name = res.get("name") or cid
+            songs_obj = res.get("songs") or {}
+            tracks = [t for t in (normalize_track(x) for x in (songs_obj.get("results") or [])) if t]
+            # If artist has a songs browseId (e.g. top songs playlist), optionally expand
+            albums_obj = res.get("albums") or {}
+            albums = []
+            for a in (albums_obj.get("results") or []):
+                bid = a.get("browseId")
+                if not bid:
+                    continue
+                albums.append({
+                    "id": bid,
+                    "title": a.get("title") or bid,
+                    "artist": name,
+                    "year": str(a.get("year") or ""),
+                    "thumbnail": pick_thumbnail(a),
+                })
+            print(json.dumps({"id": cid, "name": name, "tracks": tracks, "albums": albums}, ensure_ascii=False))
+            return
+
+        if cmd == "library_songs":
+            limit = int(sys.argv[2]) if len(sys.argv) > 2 else 100
+            if not os.path.exists(headers_path):
+                raise RuntimeError("Cookies not configured.")
+            ytm = YTMusic(headers_path)
+            raw = ytm.get_library_songs(limit=limit) or []
+            tracks = [t for t in (normalize_track(x) for x in raw) if t]
+            print(json.dumps({"tracks": tracks}, ensure_ascii=False))
+            return
+
         raise ValueError(f"unknown command: {cmd}")
 
     except Exception as e:

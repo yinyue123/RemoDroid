@@ -82,6 +82,14 @@
   }
   .pl-card:hover { background: var(--panel-hover); transform: translateY(-1px); }
   .pl-card img { width: 100%; aspect-ratio: 1; object-fit: cover; background: #222; display: block; }
+  .pl-card.artist-card img { border-radius: 50%; padding: 10px; background: transparent; }
+  .pl-card.artist-card .info { text-align: center; }
+  .subtabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+  .subtab {
+    background: var(--panel); color: var(--muted); border: 1px solid var(--border);
+    padding: 6px 14px; border-radius: 999px; cursor: pointer; font-size: 13px;
+  }
+  .subtab.active { background: #fff; color: #0d0f12; border-color: #fff; font-weight: 600; }
   .pl-card .info { padding: 10px; }
   .pl-card .title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pl-card .cnt { font-size: 12px; color: var(--muted); margin-top: 3px; }
@@ -132,7 +140,7 @@
   <nav class="tabs">
     <button class="tab active" data-tab="search">Search</button>
     <button class="tab" data-tab="liked">Liked Music</button>
-    <button class="tab" data-tab="playlists">Playlists</button>
+    <button class="tab" data-tab="playlists">Library</button>
     <button class="tab" data-tab="queue">Queue (<span id="q-count">0</span>)</button>
     <button class="tab" data-tab="settings">Settings</button>
   </nav>
@@ -165,8 +173,14 @@
   </section>
 
   <section id="tab-playlists" style="display:none;">
+    <div class="subtabs">
+      <button class="subtab active" data-lib="albums">Albums</button>
+      <button class="subtab" data-lib="artists">Artists</button>
+      <button class="subtab" data-lib="playlists">Playlists</button>
+      <button class="subtab" data-lib="songs">Songs</button>
+    </div>
     <div class="row" style="justify-content:space-between;">
-      <strong id="pl-header">Your Library Playlists</strong>
+      <strong id="pl-header">Your Library Albums</strong>
       <div class="row" style="margin:0;">
         <button id="pl-back" class="btn" style="display:none;">Back</button>
         <button id="pl-play-all" class="btn primary" style="display:none;">Play All</button>
@@ -175,6 +189,10 @@
     </div>
     <div id="pl-grid" class="pl-grid"></div>
     <div id="pl-tracks" class="track-list" style="display:none;"></div>
+    <div id="artist-albums-wrap" style="display:none;margin-top:20px;">
+      <strong style="display:block;margin-bottom:10px;">Albums</strong>
+      <div id="artist-albums-grid" class="pl-grid"></div>
+    </div>
   </section>
 
   <section id="tab-queue" style="display:none;">
@@ -503,32 +521,147 @@ $('liked-play-all').onclick = () => {
   api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: likedTracks, index: 0 }) });
 };
 
-// Playlists
-async function loadPlaylists() {
-  showNotice('Loading Playlists...');
+// Library (Albums / Artists / Playlists / Songs)
+let currentLibTab = 'albums';
+
+function resetLibraryContainers() {
   $('pl-back').style.display = 'none';
   $('pl-play-all').style.display = 'none';
   $('pl-tracks').style.display = 'none';
+  $('artist-albums-wrap').style.display = 'none';
   $('pl-grid').style.display = 'grid';
-  $('pl-header').textContent = 'Your Library Playlists';
-  try {
-    const data = await api('/api/library/playlists');
-    showNotice('');
-    const grid = $('pl-grid');
-    grid.innerHTML = '';
-    (data.playlists || []).forEach(p => {
-      const card = document.createElement('div');
-      card.className = 'pl-card';
-      card.innerHTML = `<img src="${p.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
-      card.querySelector('.title').textContent = p.title;
-      card.querySelector('.cnt').textContent = p.count ? (p.count + ' tracks') : 'Playlist';
-      card.onclick = () => openPlaylist(p.id, p.title);
-      grid.appendChild(card);
-    });
-  } catch (e) {
-    showNotice(e.message, true);
+}
+
+async function loadLibrary(kind) {
+  if (kind) currentLibTab = kind;
+  document.querySelectorAll('.subtab').forEach(b => {
+    b.classList.toggle('active', b.dataset.lib === currentLibTab);
+  });
+  resetLibraryContainers();
+
+  if (currentLibTab === 'albums') {
+    $('pl-header').textContent = 'Your Library Albums';
+    showNotice('Loading Albums...');
+    try {
+      const data = await api('/api/library/albums');
+      showNotice('');
+      renderAlbumGrid($('pl-grid'), data.albums || []);
+    } catch (e) { showNotice(e.message, true); }
+  } else if (currentLibTab === 'artists') {
+    $('pl-header').textContent = 'Your Subscribed & Library Artists';
+    showNotice('Loading Artists...');
+    try {
+      const data = await api('/api/library/artists');
+      showNotice('');
+      const grid = $('pl-grid');
+      grid.innerHTML = '';
+      if (!(data.artists || []).length) {
+        grid.innerHTML = '<div class="muted">No artists found.</div>';
+        return;
+      }
+      data.artists.forEach(a => {
+        const card = document.createElement('div');
+        card.className = 'pl-card artist-card';
+        card.innerHTML = `<img src="${a.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+        card.querySelector('.title').textContent = a.name;
+        card.querySelector('.cnt').textContent = a.subscribers || 'Artist';
+        card.onclick = () => openArtist(a.id, a.name);
+        grid.appendChild(card);
+      });
+    } catch (e) { showNotice(e.message, true); }
+  } else if (currentLibTab === 'songs') {
+    $('pl-header').textContent = 'Your Library Songs';
+    $('pl-grid').style.display = 'none';
+    $('pl-tracks').style.display = 'flex';
+    showNotice('Loading Library Songs...');
+    try {
+      const data = await api('/api/library/songs');
+      showNotice('');
+      currentPlaylistTracks = data.tracks || [];
+      $('pl-play-all').style.display = currentPlaylistTracks.length ? 'inline-block' : 'none';
+      renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
+        api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
+      });
+    } catch (e) { showNotice(e.message, true); }
+  } else {
+    $('pl-header').textContent = 'Your Library Playlists';
+    showNotice('Loading Playlists...');
+    try {
+      const data = await api('/api/library/playlists');
+      showNotice('');
+      const grid = $('pl-grid');
+      grid.innerHTML = '';
+      (data.playlists || []).forEach(p => {
+        const card = document.createElement('div');
+        card.className = 'pl-card';
+        card.innerHTML = `<img src="${p.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+        card.querySelector('.title').textContent = p.title;
+        card.querySelector('.cnt').textContent = p.count ? (p.count + ' tracks') : 'Playlist';
+        card.onclick = () => openPlaylist(p.id, p.title);
+        grid.appendChild(card);
+      });
+    } catch (e) { showNotice(e.message, true); }
   }
 }
+
+function renderAlbumGrid(grid, albums) {
+  grid.innerHTML = '';
+  if (!albums.length) {
+    grid.innerHTML = '<div class="muted">No albums found.</div>';
+    return;
+  }
+  albums.forEach(a => {
+    const card = document.createElement('div');
+    card.className = 'pl-card';
+    card.innerHTML = `<img src="${a.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+    card.querySelector('.title').textContent = a.title;
+    card.querySelector('.cnt').textContent = [a.artist, a.year].filter(Boolean).join(' · ') || 'Album';
+    card.onclick = () => openAlbum(a.id, a.title);
+    grid.appendChild(card);
+  });
+}
+
+async function openAlbum(id, title) {
+  showNotice('Loading album "' + title + '"...');
+  try {
+    const data = await api('/api/album?id=' + encodeURIComponent(id));
+    showNotice('');
+    currentPlaylistTracks = data.tracks || [];
+    $('pl-header').textContent = data.title || title;
+    $('pl-grid').style.display = 'none';
+    $('artist-albums-wrap').style.display = 'none';
+    $('pl-tracks').style.display = 'flex';
+    $('pl-back').style.display = 'inline-block';
+    $('pl-play-all').style.display = 'inline-block';
+    renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
+      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
+    });
+  } catch (e) { showNotice(e.message, true); }
+}
+
+async function openArtist(id, name) {
+  showNotice('Loading artist "' + name + '"...');
+  try {
+    const data = await api('/api/artist?id=' + encodeURIComponent(id));
+    showNotice('');
+    currentPlaylistTracks = data.tracks || [];
+    $('pl-header').textContent = data.name || name;
+    $('pl-grid').style.display = 'none';
+    $('pl-tracks').style.display = 'flex';
+    $('pl-back').style.display = 'inline-block';
+    $('pl-play-all').style.display = currentPlaylistTracks.length ? 'inline-block' : 'none';
+    renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
+      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
+    });
+    if ((data.albums || []).length) {
+      $('artist-albums-wrap').style.display = 'block';
+      renderAlbumGrid($('artist-albums-grid'), data.albums);
+    } else {
+      $('artist-albums-wrap').style.display = 'none';
+    }
+  } catch (e) { showNotice(e.message, true); }
+}
+
 async function openPlaylist(id, title) {
   showNotice('Loading playlist "' + title + '"...');
   try {
@@ -537,6 +670,7 @@ async function openPlaylist(id, title) {
     currentPlaylistTracks = data.tracks || [];
     $('pl-header').textContent = data.title || title;
     $('pl-grid').style.display = 'none';
+    $('artist-albums-wrap').style.display = 'none';
     $('pl-tracks').style.display = 'flex';
     $('pl-back').style.display = 'inline-block';
     $('pl-play-all').style.display = 'inline-block';
@@ -547,8 +681,13 @@ async function openPlaylist(id, title) {
     showNotice(e.message, true);
   }
 }
-$('pl-refresh').onclick = loadPlaylists;
-$('pl-back').onclick = loadPlaylists;
+
+document.querySelectorAll('.subtab').forEach(btn => {
+  btn.onclick = () => loadLibrary(btn.dataset.lib);
+});
+function loadPlaylists() { loadLibrary(currentLibTab); }
+$('pl-refresh').onclick = () => loadLibrary(currentLibTab);
+$('pl-back').onclick = () => loadLibrary(currentLibTab);
 $('pl-play-all').onclick = () => {
   if (!currentPlaylistTracks.length) return;
   api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: 0 }) });

@@ -254,6 +254,64 @@ func main() {
 		writeJSON(w, 200, map[string]any{"tracks": tracks})
 	}))
 
+	mux.HandleFunc("/api/library/albums", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		albums, err := ytmClient.LibraryAlbums(limit)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"albums": albums})
+	}))
+
+	mux.HandleFunc("/api/album", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id == "" {
+			writeJSON(w, 400, map[string]string{"error": "missing album id"})
+			return
+		}
+		title, tracks, err := ytmClient.AlbumTracks(id)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": id, "title": title, "tracks": tracks})
+	}))
+
+	mux.HandleFunc("/api/library/artists", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		artists, err := ytmClient.LibraryArtists(limit)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"artists": artists})
+	}))
+
+	mux.HandleFunc("/api/artist", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id == "" {
+			writeJSON(w, 400, map[string]string{"error": "missing artist id"})
+			return
+		}
+		detail, err := ytmClient.ArtistDetail(id)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, detail)
+	}))
+
+	mux.HandleFunc("/api/library/songs", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		tracks, err := ytmClient.LibrarySongs(limit)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"tracks": tracks})
+	}))
+
 	// Queue & playback control APIs
 	mux.HandleFunc("/api/player/target", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

@@ -32,6 +32,28 @@ type Playlist struct {
 	Thumbnail string `json:"thumbnail,omitempty"`
 }
 
+type Album struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Artist    string `json:"artist,omitempty"`
+	Year      string `json:"year,omitempty"`
+	Thumbnail string `json:"thumbnail,omitempty"`
+}
+
+type Artist struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Subscribers string `json:"subscribers,omitempty"`
+	Thumbnail   string `json:"thumbnail,omitempty"`
+}
+
+type ArtistDetail struct {
+	ID     string  `json:"id"`
+	Name   string  `json:"name"`
+	Tracks []Track `json:"tracks"`
+	Albums []Album `json:"albums"`
+}
+
 type Client struct {
 	HelperPath  string
 	ConfigDir   string
@@ -258,6 +280,84 @@ func (c *Client) Radio(videoID string, limit int) ([]Track, error) {
 		limit = 20
 	}
 	out, err := c.runHelper(25*time.Second, "radio", videoID, strconv.Itoa(limit))
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Tracks []Track `json:"tracks"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return res.Tracks, nil
+}
+
+func (c *Client) LibraryAlbums(limit int) ([]Album, error) {
+	if limit <= 0 || limit > 150 {
+		limit = 60
+	}
+	out, err := c.runHelper(30*time.Second, "albums", strconv.Itoa(limit))
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Albums []Album `json:"albums"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return res.Albums, nil
+}
+
+func (c *Client) AlbumTracks(browseID string) (string, []Track, error) {
+	out, err := c.runHelper(30*time.Second, "album", browseID)
+	if err != nil {
+		return "", nil, err
+	}
+	var res struct {
+		Title  string  `json:"title"`
+		Tracks []Track `json:"tracks"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		return "", nil, err
+	}
+	return res.Title, res.Tracks, nil
+}
+
+func (c *Client) LibraryArtists(limit int) ([]Artist, error) {
+	if limit <= 0 || limit > 150 {
+		limit = 60
+	}
+	out, err := c.runHelper(35*time.Second, "artists", strconv.Itoa(limit))
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Artists []Artist `json:"artists"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return res.Artists, nil
+}
+
+func (c *Client) ArtistDetail(channelID string) (*ArtistDetail, error) {
+	out, err := c.runHelper(30*time.Second, "artist", channelID)
+	if err != nil {
+		return nil, err
+	}
+	var res ArtistDetail
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *Client) LibrarySongs(limit int) ([]Track, error) {
+	if limit <= 0 || limit > 300 {
+		limit = 100
+	}
+	out, err := c.runHelper(30*time.Second, "library_songs", strconv.Itoa(limit))
 	if err != nil {
 		return nil, err
 	}
