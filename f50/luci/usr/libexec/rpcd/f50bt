@@ -16,7 +16,9 @@ case "$1" in
 	"clear": {},
 	"autoconnect": { "mac": "str" },
 	"volume": { "volume": 80 },
-	"test_audio": {}
+	"test_audio": {},
+	"set_hotspot": { "ssid": "str", "password": "str", "band": "str" },
+	"set_network_mode": { "mode": "str" }
 }
 EOF
 		;;
@@ -56,6 +58,12 @@ EOF
 				;;
 			test_audio)
 				curl -sS --max-time 20 -X POST -H "Content-Type: application/json" -d "{}" "$BASE/api/audio/test" || echo '{"error":"request failed"}'
+				;;
+			set_hotspot)
+				curl -sS --max-time 10 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/network/hotspot" || echo '{"error":"request failed"}'
+				;;
+			set_network_mode)
+				curl -sS --max-time 10 -X POST -H "Content-Type: application/json" -d "$input" "$BASE/api/network/mode" || echo '{"error":"request failed"}'
 				;;
 			*)
 				echo '{"error":"unknown method"}'

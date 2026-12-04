@@ -1,0 +1,402 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"hqnode/internal/cache"
+	"hqnode/internal/hub"
+	"hqnode/internal/ytm"
+	"hqnode/web"
+)
+
+var wsUpgrader = websocket.Upgrader{
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
+	CheckOrigin:     func(r *http.Request) bool { return true },
+}
+
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(key string, def int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func main() {
+	addr := flag.String("addr", envOr("HQNODE_ADDR", ":8090"), "HTTP listen address")
+	dataDir := flag.String("data", envOr("HQNODE_DATA_DIR", "/data"), "Data directory (cache & config)")
+	helperPath := flag.String("helper", envOr("HQNODE_HELPER", "/app/scripts/ytm_helper.py"), "Path to ytm_helper.py")
+	cacheMB := flag.Int("cache-mb", envInt("HQNODE_CACHE_MB", 2048), "Max audio cache size in MB")
+	token := flag.String("token", envOr("HQNODE_TOKEN", ""), "Optional shared access token")
+	flag.Parse()
+
+	configDir := filepath.Join(*dataDir, "config")
+	cacheDir := filepath.Join(*dataDir, "cache")
+	_ = os.MkdirAll(configDir, 0755)
+	_ = os.MkdirAll(cacheDir, 0755)
+
+	ytmClient := ytm.NewClient(configDir, *helperPath)
+	cacheMgr := cache.NewManager(cacheDir, *cacheMB, ytmClient.CookiesPath)
+	playHub := hub.NewHub(cacheMgr)
+
+	authCheck := func(r *http.Request) bool {
+		if *token == "" {
+			return true
+		}
+		if q := r.URL.Query().Get("token"); q == *token {
+			return true
+		}
+		if hdr := r.Header.Get("Authorization"); strings.HasPrefix(hdr, "Bearer ") {
+			if strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer ")) == *token {
+				return true
+			}
+		}
+		if c, err := r.Cookie("hqnode_token"); err == nil && c.Value == *token {
+			return true
+		}
+		return false
+	}
+
+	requireAuth := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !authCheck(r) {
+				writeJSON(w, 401, map[string]string{"error": "unauthorized"})
+				return
+			}
+			h(w, r)
+		}
+	}
+
+	mux := http.NewServeMux()
+
+	// Auth login helper for Web UI (sets HttpOnly cookie so <audio> requests work seamlessly)
+	mux.HandleFunc("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Token string `json:"token"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if *token != "" && req.Token != *token {
+			writeJSON(w, 401, map[string]string{"error": "invalid token"})
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     "hqnode_token",
+			Value:    req.Token,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   86400 * 30,
+		})
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	// Health check (unauthenticated)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	// WebSocket for Web UI state sync
+	mux.HandleFunc("/ws/web", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := wsUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		wc := playHub.AddWebClient(ws)
+		defer playHub.RemoveWebClient(wc)
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+
+	// WebSocket for F50 (or other remote player devices)
+	mux.HandleFunc("/ws/device", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := wsUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		id := r.URL.Query().Get("id")
+		name := r.URL.Query().Get("name")
+		playHub.RegisterDevice(id, name, ws)
+	}))
+
+	// State & Settings
+	mux.HandleFunc("/api/state", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, playHub.Snapshot())
+	}))
+
+	mux.HandleFunc("/api/settings/status", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		files, bytes := cacheMgr.Stats()
+		writeJSON(w, 200, map[string]any{
+			"has_cookies":   ytmClient.HasCookies(),
+			"ytdlp_version": ytmClient.YTDLPVersion(),
+			"cache_files":   files,
+			"cache_bytes":   bytes,
+			"cache_max_mb":  *cacheMB,
+			"auth_enabled":  *token != "",
+		})
+	}))
+
+	mux.HandleFunc("/api/settings/cookies", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			ytmClient.ClearCookies()
+			writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
+		var req struct {
+			Cookies string `json:"cookies"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		cnt, err := ytmClient.SetupCookies(req.Cookies)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "liked_sample_count": cnt})
+	}))
+
+	mux.HandleFunc("/api/cache/clear", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		removed := cacheMgr.Clear()
+		writeJSON(w, 200, map[string]any{"ok": true, "removed": removed})
+	}))
+
+	// YouTube Music discovery & library APIs
+	mux.HandleFunc("/api/search", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		if q == "" {
+			writeJSON(w, 400, map[string]string{"error": "missing query"})
+			return
+		}
+		flt := r.URL.Query().Get("filter")
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		tracks, err := ytmClient.Search(q, flt, limit)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"tracks": tracks})
+	}))
+
+	mux.HandleFunc("/api/library/liked", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		tracks, err := ytmClient.LikedSongs(limit)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"title": "Liked Music", "tracks": tracks})
+	}))
+
+	mux.HandleFunc("/api/library/playlists", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		pls, err := ytmClient.LibraryPlaylists(limit)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"playlists": pls})
+	}))
+
+	mux.HandleFunc("/api/playlist", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		pid := strings.TrimSpace(r.URL.Query().Get("id"))
+		if pid == "" {
+			writeJSON(w, 400, map[string]string{"error": "missing playlist id or url"})
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		title, tracks, err := ytmClient.PlaylistTracks(pid, limit)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": pid, "title": title, "tracks": tracks})
+	}))
+
+	mux.HandleFunc("/api/radio", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		vid := strings.TrimSpace(r.URL.Query().Get("video_id"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		tracks, err := ytmClient.Radio(vid, limit)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"tracks": tracks})
+	}))
+
+	// Queue & playback control APIs
+	mux.HandleFunc("/api/player/target", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Target string `json:"target"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		if !playHub.SetTarget(req.Target) {
+			writeJSON(w, 404, map[string]string{"error": "target device not connected"})
+			return
+		}
+		writeJSON(w, 200, playHub.Snapshot())
+	}))
+
+	mux.HandleFunc("/api/queue/set", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tracks []ytm.Track `json:"tracks"`
+			Index  int         `json:"index"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		playHub.SetQueue(req.Tracks, req.Index)
+		writeJSON(w, 200, playHub.Snapshot())
+	}))
+
+	mux.HandleFunc("/api/queue/append", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tracks []ytm.Track `json:"tracks"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		playHub.AppendQueue(req.Tracks)
+		writeJSON(w, 200, playHub.Snapshot())
+	}))
+
+	mux.HandleFunc("/api/queue/clear", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		playHub.ClearQueue()
+		writeJSON(w, 200, playHub.Snapshot())
+	}))
+
+	mux.HandleFunc("/api/player/play", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Index    int `json:"index"`
+			Position int `json:"position"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		playHub.PlayIndex(req.Index, req.Position)
+		writeJSON(w, 200, playHub.Snapshot())
+	}))
+
+	mux.HandleFunc("/api/player/command", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Action string `json:"action"` // next, prev, pause, resume, stop, seek, volume
+			Value  int    `json:"value"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		switch req.Action {
+		case "next":
+			playHub.Next()
+		case "prev":
+			playHub.Prev()
+		default:
+			playHub.Command(req.Action, req.Value)
+		}
+		writeJSON(w, 200, playHub.Snapshot())
+	}))
+
+	// Audio stream endpoint (supports HTTP Range for browsers and ?start=<sec> for F50 seeking)
+	mux.HandleFunc("/api/stream/", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		vid := strings.TrimPrefix(r.URL.Path, "/api/stream/")
+		vid = strings.TrimSpace(strings.Split(vid, "/")[0])
+		if !ytm.ValidVideoID(vid) {
+			writeJSON(w, 400, map[string]string{"error": "invalid video id"})
+			return
+		}
+		filePath, err := cacheMgr.Ensure(r.Context(), vid)
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+
+		startSec, _ := strconv.Atoi(r.URL.Query().Get("start"))
+		if startSec > 0 {
+			w.Header().Set("Content-Type", "audio/ogg")
+			cmd := exec.CommandContext(r.Context(), "ffmpeg",
+				"-hide_banner", "-loglevel", "error",
+				"-ss", strconv.Itoa(startSec),
+				"-i", filePath,
+				"-vn", "-c:a", "libopus", "-b:a", "160k", "-f", "ogg", "pipe:1",
+			)
+			cmd.Stdout = w
+			if err := cmd.Run(); err != nil {
+				log.Printf("stream: ffmpeg seek %s@%ds ended: %v", vid, startSec, err)
+			}
+			return
+		}
+
+		f, err := os.Open(filePath)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": "open cached audio failed"})
+			return
+		}
+		defer f.Close()
+
+		info, err := f.Stat()
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": "stat cached audio failed"})
+			return
+		}
+		w.Header().Set("Content-Type", cache.ContentTypeForPath(filePath))
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		http.ServeContent(w, r, filepath.Base(filePath), info.ModTime(), f)
+	}))
+
+	// Embedded Web UI
+	webRoot, err := fs.Sub(web.FS, ".")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fileServer := http.FileServer(http.FS(webRoot))
+	mux.Handle("/", fileServer)
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	log.Printf("hqnode listening on %s (data=%s, cache=%dMB, auth=%v)", *addr, *dataDir, *cacheMB, *token != "")
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("hqnode exited")
+}

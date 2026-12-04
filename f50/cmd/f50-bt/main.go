@@ -10,6 +10,8 @@ import (
 
 	"f50-bt/internal/a2dp"
 	"f50-bt/internal/bluetooth"
+	"f50-bt/internal/netmode"
+	"f50-bt/internal/phone"
 )
 
 type AudioResponse struct {
@@ -24,6 +26,8 @@ type StatusResponse struct {
 	Adapter        bluetooth.AdapterInfo  `json:"adapter"`
 	Devices        []bluetooth.DeviceInfo `json:"devices"`
 	Audio          AudioResponse          `json:"audio"`
+	Phone          phone.HFPStatus        `json:"phone"`
+	Network        netmode.Status         `json:"network"`
 	AutoConnectMAC string                 `json:"auto_connect_mac"`
 	AgentNotice    string                 `json:"agent_notice"`
 	Scanning       bool                   `json:"scanning"`
@@ -41,6 +45,43 @@ func main() {
 
 	ep := a2dp.NewEndpoint()
 	bt := bluetooth.NewManager()
+	netMgr := netmode.NewManager(bt.SetNotice)
+	pbapSrv := phone.NewPBAPServer()
+
+	var hfpSrv *phone.HFPServer
+	hfpSrv = phone.NewHFPServer(
+		func(mac, number string) {
+			log.Printf("main: HFP dial command from %s: %s", mac, number)
+			switch number {
+			case "1001":
+				if err := netMgr.SwitchToCellular("dial 1001"); err != nil {
+					ep.PlayTone("error")
+				} else {
+					ep.PlayTone("cellular")
+				}
+			case "1002":
+				if err := netMgr.SwitchToHotspot("dial 1002"); err != nil {
+					ep.PlayTone("error")
+				} else {
+					ep.PlayTone("hotspot")
+				}
+			default:
+				bt.SetNotice(fmt.Sprintf("Dialed %s (use 1001=Cellular, 1002=Phone Hotspot)", number))
+			}
+		},
+		func(mac string) {
+			bt.SetNotice("Car phone link connected (" + mac + ")")
+		},
+		func(mac string) {
+			log.Printf("main: HFP disconnected from %s; checking auto-revert to AP & Cellular", mac)
+			time.Sleep(4 * time.Second)
+			_, stillConn, _, _ := hfpSrv.Status()
+			if !stillConn && netMgr.Mode() != netmode.ModeCellular {
+				log.Printf("main: Bluetooth still disconnected; reverting to Cellular & AP")
+				_ = netMgr.SwitchToCellular("bluetooth disconnected")
+			}
+		},
+	)
 
 	mux := http.NewServeMux()
 
@@ -48,6 +89,8 @@ func main() {
 		adapter := bt.AdapterInfo()
 		devices := bt.ListDevices()
 		epStatus := ep.Status()
+		hfpReg, hfpConn, hfpMAC, lastDial := hfpSrv.Status()
+		pbapReg, pbapSynced := pbapSrv.Status()
 
 		sinkLabel := ""
 		if epStatus.Connected {
@@ -64,6 +107,15 @@ func main() {
 				Volume:     epStatus.Volume,
 				Streaming:  epStatus.Streaming,
 			},
+			Phone: phone.HFPStatus{
+				Registered: hfpReg,
+				Connected:  hfpConn,
+				DeviceMAC:  hfpMAC,
+				LastDialed: lastDial,
+				PBAPReady:  pbapReg,
+				PBAPSynced: pbapSynced,
+			},
+			Network:        netMgr.Status(),
 			AutoConnectMAC: bt.GetAutoConnect(),
 			AgentNotice:    bt.GetNotice(),
 			Scanning:       bt.IsScanning() || adapter.Discovering,
@@ -150,6 +202,11 @@ func main() {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
+		if netMgr.Mode() != netmode.ModeCellular {
+			go func() {
+				_ = netMgr.SwitchToCellular("manual bluetooth disconnect")
+			}()
+		}
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 
@@ -202,6 +259,58 @@ func main() {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/network/hotspot", func(w http.ResponseWriter, r *http.Request) {
+		var cfg netmode.HotspotConfig
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		if err := netMgr.SaveConfig(cfg); err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/network/mode", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Mode string `json:"mode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		switch req.Mode {
+		case netmode.ModeHotspot:
+			if netMgr.Status().Hotspot.SSID == "" {
+				writeJSON(w, 400, map[string]string{"error": "please save phone hotspot SSID first"})
+				return
+			}
+			// Run asynchronously so the HTTP response returns before wlan0 AP drops.
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				if err := netMgr.SwitchToHotspot("web UI"); err != nil {
+					ep.PlayTone("error")
+				} else {
+					ep.PlayTone("hotspot")
+				}
+			}()
+			writeJSON(w, 200, map[string]any{"ok": true, "switching": true})
+		case netmode.ModeCellular:
+			go func() {
+				time.Sleep(200 * time.Millisecond)
+				if err := netMgr.SwitchToCellular("web UI"); err != nil {
+					ep.PlayTone("error")
+				} else {
+					ep.PlayTone("cellular")
+				}
+			}()
+			writeJSON(w, 200, map[string]any{"ok": true, "switching": true})
+		default:
+			writeJSON(w, 400, map[string]string{"error": "invalid mode (use cellular or hotspot)"})
+		}
 	})
 
 	log.Printf("f50-bt daemon listening on %s", *addr)

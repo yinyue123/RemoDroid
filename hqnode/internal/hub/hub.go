@@ -1,0 +1,488 @@
+package hub
+
+import (
+	"encoding/json"
+	"log"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"hqnode/internal/cache"
+	"hqnode/internal/ytm"
+)
+
+type DeviceInfo struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Status      string `json:"status"` // idle, playing, paused, buffering
+	TrackID     string `json:"track_id,omitempty"`
+	Position    int    `json:"position"`
+	Volume      int    `json:"volume"`
+	BTConnected bool   `json:"bt_connected"`
+	A2DPReady   bool   `json:"a2dp_ready"`
+	NetMode     string `json:"net_mode,omitempty"`
+	LastSeen    int64  `json:"last_seen"`
+}
+
+type StateSnapshot struct {
+	Target   string       `json:"target"` // "web" or device ID (e.g. "f50")
+	Queue    []ytm.Track  `json:"queue"`
+	Index    int          `json:"index"`
+	Status   string       `json:"status"` // idle, playing, paused, buffering
+	Position int          `json:"position"`
+	Volume   int          `json:"volume"`
+	Devices  []DeviceInfo `json:"devices"`
+}
+
+type deviceConn struct {
+	info DeviceInfo
+	ws   *websocket.Conn
+	wmu  sync.Mutex
+}
+
+func (d *deviceConn) sendJSON(v any) error {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	_ = d.ws.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	return d.ws.WriteJSON(v)
+}
+
+type webClient struct {
+	ws  *websocket.Conn
+	wmu sync.Mutex
+}
+
+func (c *webClient) sendJSON(v any) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	return c.ws.WriteJSON(v)
+}
+
+type Hub struct {
+	mu       sync.Mutex
+	cacheMgr *cache.Manager
+
+	target   string
+	queue    []ytm.Track
+	index    int
+	status   string
+	position int
+	volume   int
+
+	devices    map[string]*deviceConn
+	webClients map[*webClient]bool
+}
+
+func NewHub(cacheMgr *cache.Manager) *Hub {
+	return &Hub{
+		cacheMgr:   cacheMgr,
+		target:     "web",
+		queue:      []ytm.Track{},
+		index:      -1,
+		status:     "idle",
+		volume:     80,
+		devices:    map[string]*deviceConn{},
+		webClients: map[*webClient]bool{},
+	}
+}
+
+func (h *Hub) Snapshot() StateSnapshot {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.snapshotLocked()
+}
+
+func (h *Hub) snapshotLocked() StateSnapshot {
+	q := make([]ytm.Track, len(h.queue))
+	copy(q, h.queue)
+	devs := make([]DeviceInfo, 0, len(h.devices))
+	for _, d := range h.devices {
+		devs = append(devs, d.info)
+	}
+	sort.Slice(devs, func(i, j int) bool { return devs[i].ID < devs[j].ID })
+	return StateSnapshot{
+		Target:   h.target,
+		Queue:    q,
+		Index:    h.index,
+		Status:   h.status,
+		Position: h.position,
+		Volume:   h.volume,
+		Devices:  devs,
+	}
+}
+
+func (h *Hub) broadcastLocked() {
+	snap := h.snapshotLocked()
+	msg := map[string]any{"type": "state", "state": snap}
+	for wc := range h.webClients {
+		go func(c *webClient) {
+			if err := c.sendJSON(msg); err != nil {
+				h.RemoveWebClient(c)
+			}
+		}(wc)
+	}
+}
+
+func (h *Hub) AddWebClient(ws *websocket.Conn) *webClient {
+	wc := &webClient{ws: ws}
+	h.mu.Lock()
+	h.webClients[wc] = true
+	snap := h.snapshotLocked()
+	h.mu.Unlock()
+	_ = wc.sendJSON(map[string]any{"type": "state", "state": snap})
+	return wc
+}
+
+func (h *Hub) RemoveWebClient(wc *webClient) {
+	h.mu.Lock()
+	if h.webClients[wc] {
+		delete(h.webClients, wc)
+		_ = wc.ws.Close()
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) RegisterDevice(id, name string, ws *websocket.Conn) {
+	if id == "" {
+		id = "f50"
+	}
+	if name == "" {
+		name = "F50-Audio"
+	}
+	dc := &deviceConn{
+		info: DeviceInfo{
+			ID:       id,
+			Name:     name,
+			Status:   "idle",
+			Volume:   80,
+			LastSeen: time.Now().Unix(),
+		},
+		ws: ws,
+	}
+
+	h.mu.Lock()
+	if old, ok := h.devices[id]; ok {
+		_ = old.ws.Close()
+	}
+	h.devices[id] = dc
+	h.broadcastLocked()
+	h.mu.Unlock()
+	log.Printf("hub: device connected id=%s name=%s", id, name)
+
+	defer func() {
+		h.mu.Lock()
+		if cur, ok := h.devices[id]; ok && cur == dc {
+			delete(h.devices, id)
+			if h.target == id {
+				h.target = "web"
+				h.status = "paused"
+			}
+			h.broadcastLocked()
+		}
+		h.mu.Unlock()
+		_ = ws.Close()
+		log.Printf("hub: device disconnected id=%s", id)
+	}()
+
+	for {
+		_, raw, err := ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		h.handleDeviceMessage(id, raw)
+	}
+}
+
+func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
+	var msg struct {
+		Type        string `json:"type"`
+		Status      string `json:"status"`
+		TrackID     string `json:"track_id"`
+		Position    int    `json:"position"`
+		Volume      int    `json:"volume"`
+		BTConnected bool   `json:"bt_connected"`
+		A2DPReady   bool   `json:"a2dp_ready"`
+		NetMode     string `json:"net_mode"`
+		Action      string `json:"action"`
+		Message     string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return
+	}
+
+	h.mu.Lock()
+	dc, ok := h.devices[devID]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	dc.info.LastSeen = time.Now().Unix()
+
+	switch msg.Type {
+	case "ping":
+		h.mu.Unlock()
+		_ = dc.sendJSON(map[string]any{"type": "pong"})
+		return
+
+	case "state":
+		if msg.Status != "" {
+			dc.info.Status = msg.Status
+		}
+		dc.info.TrackID = msg.TrackID
+		dc.info.Position = msg.Position
+		if msg.Volume > 0 {
+			dc.info.Volume = msg.Volume
+		}
+		dc.info.BTConnected = msg.BTConnected
+		dc.info.A2DPReady = msg.A2DPReady
+		dc.info.NetMode = msg.NetMode
+		if h.target == devID {
+			h.status = dc.info.Status
+			h.position = dc.info.Position
+			if msg.Volume > 0 {
+				h.volume = msg.Volume
+			}
+		}
+		h.broadcastLocked()
+		h.mu.Unlock()
+		return
+
+	case "track_ended":
+		shouldAdvance := h.target == devID && h.index >= 0 && h.index+1 < len(h.queue)
+		nextIdx := h.index + 1
+		if !shouldAdvance && h.target == devID {
+			h.status = "idle"
+			h.position = 0
+			h.broadcastLocked()
+		}
+		h.mu.Unlock()
+		if shouldAdvance {
+			h.PlayIndex(nextIdx, 0)
+		}
+		return
+
+	case "remote_control":
+		h.mu.Unlock()
+		switch msg.Action {
+		case "next":
+			h.Next()
+		case "prev":
+			h.Prev()
+		case "pause":
+			h.Command("pause", 0)
+		case "play":
+			h.Command("resume", 0)
+		}
+		return
+
+	case "error":
+		log.Printf("hub: device %s reported error: %s", devID, msg.Message)
+		if h.target == devID {
+			h.status = "paused"
+			h.broadcastLocked()
+		}
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) SetTarget(target string) bool {
+	h.mu.Lock()
+	if target != "web" {
+		if _, ok := h.devices[target]; !ok {
+			h.mu.Unlock()
+			return false
+		}
+	}
+	prevTarget := h.target
+	if prevTarget != "web" && prevTarget != target {
+		if oldDev, ok := h.devices[prevTarget]; ok {
+			go oldDev.sendJSON(map[string]any{"type": "stop"})
+		}
+	}
+	h.target = target
+	shouldDispatch := target != "web" && h.index >= 0 && h.index < len(h.queue) && h.status == "playing"
+	idx := h.index
+	pos := h.position
+	h.broadcastLocked()
+	h.mu.Unlock()
+
+	if shouldDispatch {
+		h.PlayIndex(idx, pos)
+	}
+	return true
+}
+
+func (h *Hub) SetQueue(tracks []ytm.Track, startIndex int) {
+	h.mu.Lock()
+	h.queue = make([]ytm.Track, len(tracks))
+	copy(h.queue, tracks)
+	if startIndex < 0 || startIndex >= len(h.queue) {
+		if len(h.queue) > 0 {
+			startIndex = 0
+		} else {
+			startIndex = -1
+		}
+	}
+	h.index = startIndex
+	h.position = 0
+	h.broadcastLocked()
+	h.mu.Unlock()
+
+	if startIndex >= 0 {
+		h.PlayIndex(startIndex, 0)
+	}
+}
+
+func (h *Hub) AppendQueue(tracks []ytm.Track) {
+	h.mu.Lock()
+	wasEmpty := len(h.queue) == 0
+	h.queue = append(h.queue, tracks...)
+	if wasEmpty && len(h.queue) > 0 {
+		h.index = 0
+	}
+	h.broadcastLocked()
+	h.mu.Unlock()
+}
+
+func (h *Hub) ClearQueue() {
+	h.mu.Lock()
+	h.queue = []ytm.Track{}
+	h.index = -1
+	h.status = "idle"
+	h.position = 0
+	if h.target != "web" {
+		if dc, ok := h.devices[h.target]; ok {
+			go dc.sendJSON(map[string]any{"type": "stop"})
+		}
+	}
+	h.broadcastLocked()
+	h.mu.Unlock()
+}
+
+func (h *Hub) PlayIndex(idx, startSec int) {
+	h.mu.Lock()
+	if idx < 0 || idx >= len(h.queue) {
+		h.mu.Unlock()
+		return
+	}
+	h.index = idx
+	h.position = startSec
+	h.status = "playing"
+	track := h.queue[idx]
+	target := h.target
+	var dc *deviceConn
+	if target != "web" {
+		dc = h.devices[target]
+	}
+	var nextID string
+	if idx+1 < len(h.queue) {
+		nextID = h.queue[idx+1].ID
+	}
+	h.broadcastLocked()
+	h.mu.Unlock()
+
+	// Prefetch next track in background for gapless playback
+	if nextID != "" && h.cacheMgr != nil {
+		h.cacheMgr.Prefetch(nextID)
+	}
+
+	if dc != nil {
+		_ = dc.sendJSON(map[string]any{
+			"type":       "play",
+			"track_id":   track.ID,
+			"title":      track.Title,
+			"artist":     track.Artist,
+			"album":      track.Album,
+			"duration":   track.Duration,
+			"position":   startSec,
+			"stream_url": "/api/stream/" + track.ID,
+		})
+	}
+}
+
+func (h *Hub) Next() {
+	h.mu.Lock()
+	if len(h.queue) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	next := (h.index + 1) % len(h.queue)
+	h.mu.Unlock()
+	h.PlayIndex(next, 0)
+}
+
+func (h *Hub) Prev() {
+	h.mu.Lock()
+	if len(h.queue) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	prev := h.index - 1
+	if prev < 0 {
+		prev = len(h.queue) - 1
+	}
+	h.mu.Unlock()
+	h.PlayIndex(prev, 0)
+}
+
+func (h *Hub) Command(action string, value int) {
+	h.mu.Lock()
+	target := h.target
+	var dc *deviceConn
+	if target != "web" {
+		dc = h.devices[target]
+	}
+
+	switch action {
+	case "pause":
+		h.status = "paused"
+		if dc != nil {
+			go dc.sendJSON(map[string]any{"type": "pause"})
+		}
+	case "resume":
+		if h.index >= 0 && h.index < len(h.queue) {
+			h.status = "playing"
+			if dc != nil {
+				go dc.sendJSON(map[string]any{"type": "resume"})
+			}
+		}
+	case "stop":
+		h.status = "idle"
+		h.position = 0
+		if dc != nil {
+			go dc.sendJSON(map[string]any{"type": "stop"})
+		}
+	case "seek":
+		if value < 0 {
+			value = 0
+		}
+		h.position = value
+		if dc != nil && h.index >= 0 && h.index < len(h.queue) {
+			track := h.queue[h.index]
+			go dc.sendJSON(map[string]any{
+				"type":       "seek",
+				"track_id":   track.ID,
+				"position":   value,
+				"stream_url": "/api/stream/" + track.ID,
+			})
+		}
+	case "volume":
+		if value < 0 {
+			value = 0
+		}
+		if value > 100 {
+			value = 100
+		}
+		h.volume = value
+		if dc != nil {
+			go dc.sendJSON(map[string]any{"type": "set_volume", "volume": value})
+		}
+	}
+
+	h.broadcastLocked()
+	h.mu.Unlock()
+}

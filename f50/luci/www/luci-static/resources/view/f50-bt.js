@@ -67,10 +67,23 @@ var callTestAudio = rpc.declare({
 	method: 'test_audio'
 });
 
+var callSetHotspot = rpc.declare({
+	object: 'f50bt',
+	method: 'set_hotspot',
+	params: [ 'ssid', 'password', 'band' ]
+});
+
+var callSetNetworkMode = rpc.declare({
+	object: 'f50bt',
+	method: 'set_network_mode',
+	params: [ 'mode' ]
+});
+
 return view.extend({
 	busy: false,
 	lastState: null,
 	showUnnamed: false,
+	hotspotLoaded: false,
 
 	isUnnamed: function(d) {
 		if (!d.name) return true;
@@ -180,6 +193,53 @@ return view.extend({
 		if (volInput && document.activeElement !== volInput && typeof audio.volume === 'number') {
 			volInput.value = audio.volume;
 			if (volLabel) volLabel.textContent = audio.volume + '%';
+		}
+
+		// Phone (HFP / PBAP) section
+		var phone = st.phone || {};
+		var phoneEl = document.getElementById('f50bt-phone-status');
+		if (phoneEl) {
+			if (phone.connected) {
+				var ptxt = 'Connected (' + (phone.device_mac || 'car') + ')';
+				if (phone.pbap_synced) ptxt += ' · Contacts Synced';
+				if (phone.last_dialed) ptxt += ' · Last dial: ' + phone.last_dialed;
+				phoneEl.textContent = ptxt;
+				phoneEl.style.color = '#5cb85c';
+			} else if (phone.registered) {
+				phoneEl.textContent = 'Ready (HFP + PBAP Phonebook: 1001 自身网络 / 1002 连接手机热点)';
+				phoneEl.style.color = '';
+			} else {
+				phoneEl.textContent = 'Registering...';
+				phoneEl.style.color = '#f0ad4e';
+			}
+		}
+
+		// Network Switch (Phone Hotspot) section
+		var net = st.network || {};
+		var netModeEl = document.getElementById('f50bt-net-mode');
+		var ssidInput = document.getElementById('f50bt-hotspot-ssid');
+		var passInput = document.getElementById('f50bt-hotspot-pass');
+		var bandSelect = document.getElementById('f50bt-hotspot-band');
+
+		if (netModeEl) {
+			if (net.mode === 'hotspot') {
+				netModeEl.textContent = 'Phone Hotspot (' + ((net.hotspot && net.hotspot.ssid) || '') +
+					(net.hotspot_ip ? ', IP ' + net.hotspot_ip : '') +
+					(net.active_band ? ', ' + net.active_band.toUpperCase() : '') + ')';
+				netModeEl.style.color = '#5cb85c';
+			} else if (net.mode === 'switching') {
+				netModeEl.textContent = 'Switching... ' + (net.last_message || '');
+				netModeEl.style.color = '#f0ad4e';
+			} else {
+				netModeEl.textContent = 'Cellular & AP (Default)';
+				netModeEl.style.color = '';
+			}
+		}
+		if (!this.hotspotLoaded && net.hotspot) {
+			if (ssidInput) ssidInput.value = net.hotspot.ssid || '';
+			if (passInput) passInput.value = net.hotspot.password || '';
+			if (bandSelect) bandSelect.value = net.hotspot.band || 'auto';
+			this.hotspotLoaded = true;
 		}
 
 		// Devices table
@@ -321,6 +381,10 @@ return view.extend({
 					E('div', { 'class': 'tr' }, [
 						E('div', { 'class': 'td left' }, 'Audio Output (A2DP)'),
 						E('div', { 'class': 'td left', 'id': 'f50bt-audio-sink' }, '-')
+					]),
+					E('div', { 'class': 'tr' }, [
+						E('div', { 'class': 'td left' }, 'Phone Control (HFP/PBAP)'),
+						E('div', { 'class': 'td left', 'id': 'f50bt-phone-status' }, '-')
 					])
 				]),
 				E('div', { 'style': 'margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;' }, [
@@ -366,6 +430,76 @@ return view.extend({
 						}
 					}),
 					E('span', { 'id': 'f50bt-vol-label' }, '80%')
+				])
+			]),
+
+			E('div', { 'class': 'cbi-section' }, [
+				E('h3', {}, 'Phone Hotspot & Car Dial Switch'),
+				E('div', { 'class': 'cbi-section-descr', 'style': 'margin-bottom:10px;' },
+					'Dial from your car phonebook: "自身网络" (1001) or "连接手机热点" (1002). Because F50 Wi-Fi cannot run AP and Client simultaneously, switching to Phone Hotspot temporarily disables F50 AP; disconnecting Bluetooth or connection timeout automatically restores Cellular & AP.'),
+				E('div', { 'class': 'table' }, [
+					E('div', { 'class': 'tr' }, [
+						E('div', { 'class': 'td left', 'style': 'width:30%' }, 'Current Network Mode'),
+						E('div', { 'class': 'td left' }, E('strong', { 'id': 'f50bt-net-mode' }, 'Loading...'))
+					]),
+					E('div', { 'class': 'tr' }, [
+						E('div', { 'class': 'td left' }, 'Phone Hotspot SSID'),
+						E('div', { 'class': 'td left' }, E('input', {
+							'id': 'f50bt-hotspot-ssid',
+							'type': 'text',
+							'class': 'cbi-input-text',
+							'placeholder': 'e.g. iPhone',
+							'style': 'max-width:260px;width:100%;'
+						}))
+					]),
+					E('div', { 'class': 'tr' }, [
+						E('div', { 'class': 'td left' }, 'Phone Hotspot Password'),
+						E('div', { 'class': 'td left' }, E('input', {
+							'id': 'f50bt-hotspot-pass',
+							'type': 'password',
+							'class': 'cbi-input-text',
+							'placeholder': 'Hotspot Wi-Fi password',
+							'style': 'max-width:260px;width:100%;'
+						}))
+					]),
+					E('div', { 'class': 'tr' }, [
+						E('div', { 'class': 'td left' }, 'Hotspot Band'),
+						E('div', { 'class': 'td left' }, E('select', {
+							'id': 'f50bt-hotspot-band',
+							'class': 'cbi-input-select',
+							'style': 'max-width:260px;width:100%;'
+						}, [
+							E('option', { 'value': 'auto' }, 'Auto (5GHz first, then 2.4GHz — iPhone Recommended)'),
+							E('option', { 'value': '5g' }, '5 GHz only'),
+							E('option', { 'value': '2g' }, '2.4 GHz only (Maximize Compatibility)')
+						]))
+					])
+				]),
+				E('div', { 'style': 'margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;' }, [
+					E('button', {
+						'class': 'btn cbi-button cbi-button-save',
+						'click': function() {
+							var ssid = (document.getElementById('f50bt-hotspot-ssid') || {}).value || '';
+							var pass = (document.getElementById('f50bt-hotspot-pass') || {}).value || '';
+							var band = (document.getElementById('f50bt-hotspot-band') || {}).value || 'auto';
+							self.runAction(function() { return callSetHotspot(ssid, pass, band); },
+								'Saving phone hotspot configuration...');
+						}
+					}, 'Save Hotspot Config'),
+					E('button', {
+						'class': 'btn cbi-button cbi-button-action',
+						'click': function() {
+							self.runAction(function() { return callSetNetworkMode('cellular'); },
+								'Switching to Cellular & AP (1001)...');
+						}
+					}, 'Switch to Cellular (1001)'),
+					E('button', {
+						'class': 'btn cbi-button cbi-button-positive',
+						'click': function() {
+							self.runAction(function() { return callSetNetworkMode('hotspot'); },
+								'Switching to Phone Hotspot (1002)... F50 Wi-Fi AP will pause while connected.');
+						}
+					}, 'Switch to Phone Hotspot (1002)')
 				])
 			]),
 

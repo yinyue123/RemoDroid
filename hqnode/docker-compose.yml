@@ -1,0 +1,14 @@
+services:
+  hqnode:
+    build: .
+    container_name: hqnode
+    restart: unless-stopped
+    ports:
+      - "8890:8090"
+    environment:
+      - HQNODE_ADDR=:8090
+      - HQNODE_TOKEN=change-me-to-a-secret
+      - HQNODE_CACHE_MB=2048
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./data:/data

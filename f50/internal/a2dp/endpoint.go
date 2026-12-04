@@ -349,6 +349,13 @@ func (ep *Endpoint) PlayTestChime() error {
 	return ep.streamer.PlayTestChime()
 }
 
+// PlayTone plays a short notification tone ("hotspot", "cellular", "error") if A2DP is connected.
+func (ep *Endpoint) PlayTone(kind string) {
+	if err := ep.streamer.PlayTone(kind); err != nil {
+		log.Printf("a2dp: PlayTone(%s) skipped: %v", kind, err)
+	}
+}
+
 // Stop stops any active audio stream.
 func (ep *Endpoint) Stop() {
 	ep.streamer.Stop()

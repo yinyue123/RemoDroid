@@ -18,7 +18,9 @@
 					"clear",
 					"autoconnect",
 					"volume",
-					"test_audio"
+					"test_audio",
+					"set_hotspot",
+					"set_network_mode"
 				]
 			}
 		}

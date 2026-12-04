@@ -1,0 +1,659 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>HQNode — YouTube Music &amp; F50 Cast</title>
+<style>
+  :root {
+    --bg: #0d0f12;
+    --panel: #161920;
+    --panel-hover: #1f242e;
+    --border: #262c38;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #ff3d5a;
+    --accent-hover: #ff5670;
+    --green: #22c55e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); padding-bottom: 112px;
+  }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(13, 15, 18, 0.92); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border); padding: 12px 16px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .brand { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tab {
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 13px; font-weight: 500;
+  }
+  .tab:hover { color: var(--text); background: var(--panel); }
+  .tab.active { color: #fff; background: var(--panel-hover); border-color: var(--border); }
+
+  main { max-width: 980px; margin: 0 auto; padding: 18px 16px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+  input[type=text], input[type=password], select, textarea {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 12px; font-size: 14px; outline: none;
+  }
+  input[type=text]:focus, textarea:focus, select:focus { border-color: var(--accent); }
+  .grow { flex: 1; min-width: 180px; }
+  button.btn {
+    background: var(--panel-hover); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 14px; cursor: pointer; font-size: 13px; font-weight: 500;
+  }
+  button.btn:hover { background: #2a3140; }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.btn.primary:hover { background: var(--accent-hover); }
+  button.btn.sm { padding: 5px 10px; font-size: 12px; }
+
+  .notice {
+    padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 13px;
+    background: #1b2230; border: 1px solid #2b364d; display: none;
+  }
+  .notice.err { background: #2d171c; border-color: #6b2430; color: #fda4af; }
+
+  .track-list { display: flex; flex-direction: column; gap: 6px; }
+  .track {
+    display: flex; align-items: center; gap: 12px; padding: 8px 10px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    cursor: pointer; transition: background 0.12s;
+  }
+  .track:hover { background: var(--panel-hover); }
+  .track.playing { border-color: var(--accent); background: #21151b; }
+  .track img { width: 46px; height: 46px; border-radius: 6px; object-fit: cover; background: #222; flex-shrink: 0; }
+  .track .meta { flex: 1; min-width: 0; }
+  .track .title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .track .sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+  .track .dur { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .track .actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+  .pl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
+  .pl-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden; cursor: pointer; transition: transform 0.12s, background 0.12s;
+  }
+  .pl-card:hover { background: var(--panel-hover); transform: translateY(-1px); }
+  .pl-card img { width: 100%; aspect-ratio: 1; object-fit: cover; background: #222; display: block; }
+  .pl-card .info { padding: 10px; }
+  .pl-card .title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pl-card .cnt { font-size: 12px; color: var(--muted); margin-top: 3px; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px; margin-bottom: 16px;
+  }
+  .card h3 { margin: 0 0 10px 0; font-size: 15px; }
+  .muted { color: var(--muted); font-size: 13px; }
+
+  .player-bar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+    background: rgba(20, 23, 30, 0.96); backdrop-filter: blur(12px);
+    border-top: 1px solid var(--border); padding: 10px 16px;
+  }
+  .player-inner {
+    max-width: 980px; margin: 0 auto;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .player-top { display: flex; align-items: center; gap: 12px; justify-content: space-between; flex-wrap: wrap; }
+  .now-playing { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+  .now-playing img { width: 42px; height: 42px; border-radius: 6px; object-fit: cover; background: #222; }
+  .now-playing .np-text { min-width: 0; }
+  .now-playing .np-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .now-playing .np-artist { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .controls { display: flex; align-items: center; gap: 8px; }
+  .target-box { display: flex; align-items: center; gap: 8px; }
+  .pill {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: var(--muted);
+  }
+  .pill.online { background: rgba(34,197,94,0.16); color: var(--green); }
+  .progress-row { display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  input[type=range] { accent-color: var(--accent); cursor: pointer; }
+  #seek-bar { flex: 1; }
+
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 50;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 20px; width: 100%; max-width: 380px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand"><span class="dot"></span> HQNode</div>
+  <nav class="tabs">
+    <button class="tab active" data-tab="search">Search</button>
+    <button class="tab" data-tab="liked">Liked Music</button>
+    <button class="tab" data-tab="playlists">Playlists</button>
+    <button class="tab" data-tab="queue">Queue (<span id="q-count">0</span>)</button>
+    <button class="tab" data-tab="settings">Settings</button>
+  </nav>
+</header>
+
+<main>
+  <div id="notice" class="notice"></div>
+
+  <section id="tab-search">
+    <div class="row">
+      <input id="search-input" type="text" class="grow" placeholder="Search YouTube Music songs, or paste a playlist URL...">
+      <select id="search-filter">
+        <option value="songs">Songs</option>
+        <option value="videos">Videos</option>
+      </select>
+      <button id="search-btn" class="btn primary">Search</button>
+    </div>
+    <div id="search-results" class="track-list"></div>
+  </section>
+
+  <section id="tab-liked" style="display:none;">
+    <div class="row" style="justify-content:space-between;">
+      <strong>Your Liked Music (YouTube Music)</strong>
+      <div class="row" style="margin:0;">
+        <button id="liked-refresh" class="btn">Refresh</button>
+        <button id="liked-play-all" class="btn primary">Play All</button>
+      </div>
+    </div>
+    <div id="liked-results" class="track-list"></div>
+  </section>
+
+  <section id="tab-playlists" style="display:none;">
+    <div class="row" style="justify-content:space-between;">
+      <strong id="pl-header">Your Library Playlists</strong>
+      <div class="row" style="margin:0;">
+        <button id="pl-back" class="btn" style="display:none;">Back</button>
+        <button id="pl-play-all" class="btn primary" style="display:none;">Play All</button>
+        <button id="pl-refresh" class="btn">Refresh</button>
+      </div>
+    </div>
+    <div id="pl-grid" class="pl-grid"></div>
+    <div id="pl-tracks" class="track-list" style="display:none;"></div>
+  </section>
+
+  <section id="tab-queue" style="display:none;">
+    <div class="row" style="justify-content:space-between;">
+      <strong>Playback Queue</strong>
+      <div class="row" style="margin:0;">
+        <button id="queue-radio" class="btn">Load Similar Radio</button>
+        <button id="queue-clear" class="btn">Clear Queue</button>
+      </div>
+    </div>
+    <div id="queue-list" class="track-list"></div>
+  </section>
+
+  <section id="tab-settings" style="display:none;">
+    <div class="card">
+      <h3>YouTube Music Cookies (for Liked Songs &amp; Playlists)</h3>
+      <p class="muted">
+        Paste either a Netscape <code>cookies.txt</code> exported from your browser while logged into
+        <code>music.youtube.com</code>, or paste the raw <code>Cookie: ...</code> header copied from DevTools.
+        Status: <strong id="cookie-status">Checking...</strong>
+      </p>
+      <textarea id="cookies-input" rows="6" style="width:100%;font-family:monospace;font-size:12px;" placeholder="# Netscape HTTP Cookie File ... OR Cookie: SAPISID=...; ..."></textarea>
+      <div class="row" style="margin-top:10px;margin-bottom:0;">
+        <button id="save-cookies" class="btn primary">Save &amp; Verify Cookies</button>
+        <button id="clear-cookies" class="btn">Remove Cookies</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Server &amp; Audio Cache</h3>
+      <p class="muted" id="server-info">Loading...</p>
+      <button id="clear-cache" class="btn">Clear Audio Cache</button>
+    </div>
+  </section>
+</main>
+
+<div class="player-bar">
+  <div class="player-inner">
+    <div class="player-top">
+      <div class="now-playing">
+        <img id="np-img" src="" alt="" style="visibility:hidden;">
+        <div class="np-text">
+          <div id="np-title" class="np-title">Nothing playing</div>
+          <div id="np-artist" class="np-artist">Search or pick a song to start</div>
+        </div>
+      </div>
+
+      <div class="controls">
+        <button id="btn-prev" class="btn sm">&#9664;&#9664;</button>
+        <button id="btn-play" class="btn primary sm">Play</button>
+        <button id="btn-next" class="btn sm">&#9654;&#9654;</button>
+      </div>
+
+      <div class="target-box">
+        <span id="f50-pill" class="pill">F50 Offline</span>
+        <select id="target-select" style="padding:6px 10px;font-size:12px;">
+          <option value="web">This Browser</option>
+        </select>
+        <input id="vol-bar" type="range" min="0" max="100" value="80" style="width:76px;" title="Volume">
+      </div>
+    </div>
+
+    <div class="progress-row">
+      <span id="cur-time">0:00</span>
+      <input id="seek-bar" type="range" min="0" max="100" value="0">
+      <span id="tot-time">0:00</span>
+    </div>
+  </div>
+</div>
+
+<div id="auth-modal" class="modal-bg">
+  <div class="modal">
+    <h3 style="margin-top:0;">HQNode Access Token</h3>
+    <p class="muted">Enter the server token configured in <code>HQNODE_TOKEN</code>.</p>
+    <input id="token-input" type="password" style="width:100%;margin-bottom:12px;" placeholder="Access token">
+    <button id="token-submit" class="btn primary" style="width:100%;">Sign In</button>
+  </div>
+</div>
+
+<audio id="audio-el" preload="auto"></audio>
+
+<script>
+const $ = id => document.getElementById(id);
+const audio = $('audio-el');
+
+let state = { target: 'web', queue: [], index: -1, status: 'idle', position: 0, volume: 80, devices: [] };
+let currentTrackLoaded = '';
+let likedTracks = [];
+let currentPlaylistTracks = [];
+let seeking = false;
+let ws = null;
+
+function fmtTime(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+function showNotice(msg, isErr) {
+  const el = $('notice');
+  if (!msg) { el.style.display = 'none'; return; }
+  el.textContent = msg;
+  el.className = 'notice' + (isErr ? ' err' : '');
+  el.style.display = 'block';
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts
+  });
+  if (res.status === 401) {
+    $('auth-modal').style.display = 'flex';
+    throw new Error('Unauthorized');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function renderTrackList(container, tracks, onPlay) {
+  container.innerHTML = '';
+  if (!tracks || !tracks.length) {
+    container.innerHTML = '<div class="muted" style="padding:12px 0;">No tracks found.</div>';
+    return;
+  }
+  const curId = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index].id : '';
+  tracks.forEach((t, idx) => {
+    const row = document.createElement('div');
+    row.className = 'track' + (t.id === curId ? ' playing' : '');
+    const img = document.createElement('img');
+    img.src = t.thumbnail || '';
+    img.loading = 'lazy';
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.innerHTML = `<div class="title"></div><div class="sub"></div>`;
+    meta.querySelector('.title').textContent = t.title;
+    meta.querySelector('.sub').textContent = [t.artist, t.album].filter(Boolean).join(' · ');
+    const dur = document.createElement('div');
+    dur.className = 'dur';
+    dur.textContent = fmtTime(t.duration);
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const addBtn = document.createElement('button');
+    addBtn.className = 'btn sm';
+    addBtn.textContent = '+ Queue';
+    addBtn.onclick = e => {
+      e.stopPropagation();
+      api('/api/queue/append', { method: 'POST', body: JSON.stringify({ tracks: [t] }) })
+        .then(() => showNotice('Added "' + t.title + '" to queue'))
+        .catch(err => showNotice(err.message, true));
+    };
+    actions.appendChild(addBtn);
+    row.append(img, meta, dur, actions);
+    row.onclick = () => onPlay(idx);
+    container.appendChild(row);
+  });
+}
+
+function syncAudioWithState() {
+  const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
+  $('q-count').textContent = state.queue.length;
+
+  // Update target dropdown
+  const sel = $('target-select');
+  const prevVal = sel.value;
+  sel.innerHTML = '<option value="web">This Browser</option>';
+  (state.devices || []).forEach(d => {
+    const opt = document.createElement('option');
+    opt.value = d.id;
+    opt.textContent = `${d.name}${d.a2dp_ready ? ' (A2DP)' : ''}`;
+    sel.appendChild(opt);
+  });
+  sel.value = state.target || 'web';
+
+  const pill = $('f50-pill');
+  if (state.devices && state.devices.length > 0) {
+    const d = state.devices[0];
+    pill.textContent = d.a2dp_ready ? `${d.name} Ready` : `${d.name} Online`;
+    pill.className = 'pill online';
+  } else {
+    pill.textContent = 'F50 Offline';
+    pill.className = 'pill';
+  }
+
+  if (cur) {
+    $('np-title').textContent = cur.title;
+    $('np-artist').textContent = cur.artist || '';
+    if (cur.thumbnail) {
+      $('np-img').src = cur.thumbnail;
+      $('np-img').style.visibility = 'visible';
+    }
+    $('tot-time').textContent = fmtTime(cur.duration);
+    if (!seeking) {
+      $('seek-bar').max = Math.max(1, cur.duration || 100);
+      if (state.target !== 'web') {
+        $('seek-bar').value = state.position || 0;
+        $('cur-time').textContent = fmtTime(state.position || 0);
+      }
+    }
+  } else {
+    $('np-title').textContent = 'Nothing playing';
+    $('np-artist').textContent = 'Search or pick a song to start';
+    $('np-img').style.visibility = 'hidden';
+  }
+
+  $('btn-play').textContent = state.status === 'playing' ? 'Pause' : 'Play';
+  $('vol-bar').value = state.volume;
+  audio.volume = (state.volume || 80) / 100;
+
+  // Local browser audio engine
+  if (state.target !== 'web') {
+    if (!audio.paused) audio.pause();
+  } else if (cur) {
+    const wantSrc = '/api/stream/' + encodeURIComponent(cur.id);
+    if (currentTrackLoaded !== cur.id) {
+      currentTrackLoaded = cur.id;
+      audio.src = wantSrc;
+      if (state.status === 'playing') {
+        audio.play().catch(() => {});
+      }
+    } else {
+      if (state.status === 'playing' && audio.paused) {
+        audio.play().catch(() => {});
+      } else if (state.status !== 'playing' && !audio.paused) {
+        audio.pause();
+      }
+    }
+  } else {
+    currentTrackLoaded = '';
+    if (!audio.paused) audio.pause();
+  }
+
+  renderTrackList($('queue-list'), state.queue, idx => {
+    api('/api/player/play', { method: 'POST', body: JSON.stringify({ index: idx, position: 0 }) }).catch(e => showNotice(e.message, true));
+  });
+}
+
+audio.addEventListener('timeupdate', () => {
+  if (state.target === 'web' && !seeking) {
+    if (audio.duration && isFinite(audio.duration)) {
+      $('seek-bar').max = Math.floor(audio.duration);
+      $('tot-time').textContent = fmtTime(audio.duration);
+    }
+    $('seek-bar').value = Math.floor(audio.currentTime || 0);
+    $('cur-time').textContent = fmtTime(audio.currentTime || 0);
+  }
+});
+audio.addEventListener('ended', () => {
+  if (state.target === 'web') {
+    api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'next' }) }).catch(() => {});
+  }
+});
+
+// Controls
+$('btn-play').onclick = () => {
+  const act = state.status === 'playing' ? 'pause' : 'resume';
+  api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: act }) }).catch(e => showNotice(e.message, true));
+};
+$('btn-next').onclick = () => api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'next' }) }).catch(e => showNotice(e.message, true));
+$('btn-prev').onclick = () => api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'prev' }) }).catch(e => showNotice(e.message, true));
+$('target-select').onchange = e => {
+  api('/api/player/target', { method: 'POST', body: JSON.stringify({ target: e.target.value }) })
+    .then(st => { state = st; syncAudioWithState(); })
+    .catch(err => showNotice(err.message, true));
+};
+$('vol-bar').onchange = e => {
+  api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'volume', value: parseInt(e.target.value, 10) }) }).catch(() => {});
+};
+$('seek-bar').oninput = () => { seeking = true; $('cur-time').textContent = fmtTime($('seek-bar').value); };
+$('seek-bar').onchange = e => {
+  seeking = false;
+  const pos = parseInt(e.target.value, 10);
+  if (state.target === 'web') {
+    audio.currentTime = pos;
+  } else {
+    api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'seek', value: pos }) }).catch(() => {});
+  }
+};
+
+// Search
+async function doSearch() {
+  const q = $('search-input').value.trim();
+  if (!q) return;
+  showNotice('Searching...');
+  try {
+    if (q.includes('list=')) {
+      const data = await api('/api/playlist?id=' + encodeURIComponent(q));
+      showNotice(`Loaded playlist: ${data.title} (${(data.tracks || []).length} tracks)`);
+      renderTrackList($('search-results'), data.tracks || [], idx => {
+        api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: data.tracks, index: idx }) });
+      });
+    } else {
+      const flt = $('search-filter').value;
+      const data = await api(`/api/search?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(flt)}`);
+      showNotice('');
+      renderTrackList($('search-results'), data.tracks || [], idx => {
+        api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: data.tracks, index: idx }) });
+      });
+    }
+  } catch (e) {
+    showNotice(e.message, true);
+  }
+}
+$('search-btn').onclick = doSearch;
+$('search-input').onkeydown = e => { if (e.key === 'Enter') doSearch(); };
+
+// Liked Music
+async function loadLiked() {
+  showNotice('Loading Liked Music...');
+  try {
+    const data = await api('/api/library/liked?limit=150');
+    likedTracks = data.tracks || [];
+    showNotice('');
+    renderTrackList($('liked-results'), likedTracks, idx => {
+      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: likedTracks, index: idx }) });
+    });
+  } catch (e) {
+    showNotice(e.message, true);
+  }
+}
+$('liked-refresh').onclick = loadLiked;
+$('liked-play-all').onclick = () => {
+  if (!likedTracks.length) return;
+  api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: likedTracks, index: 0 }) });
+};
+
+// Playlists
+async function loadPlaylists() {
+  showNotice('Loading Playlists...');
+  $('pl-back').style.display = 'none';
+  $('pl-play-all').style.display = 'none';
+  $('pl-tracks').style.display = 'none';
+  $('pl-grid').style.display = 'grid';
+  $('pl-header').textContent = 'Your Library Playlists';
+  try {
+    const data = await api('/api/library/playlists');
+    showNotice('');
+    const grid = $('pl-grid');
+    grid.innerHTML = '';
+    (data.playlists || []).forEach(p => {
+      const card = document.createElement('div');
+      card.className = 'pl-card';
+      card.innerHTML = `<img src="${p.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+      card.querySelector('.title').textContent = p.title;
+      card.querySelector('.cnt').textContent = p.count ? (p.count + ' tracks') : 'Playlist';
+      card.onclick = () => openPlaylist(p.id, p.title);
+      grid.appendChild(card);
+    });
+  } catch (e) {
+    showNotice(e.message, true);
+  }
+}
+async function openPlaylist(id, title) {
+  showNotice('Loading playlist "' + title + '"...');
+  try {
+    const data = await api('/api/playlist?id=' + encodeURIComponent(id));
+    showNotice('');
+    currentPlaylistTracks = data.tracks || [];
+    $('pl-header').textContent = data.title || title;
+    $('pl-grid').style.display = 'none';
+    $('pl-tracks').style.display = 'flex';
+    $('pl-back').style.display = 'inline-block';
+    $('pl-play-all').style.display = 'inline-block';
+    renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
+      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
+    });
+  } catch (e) {
+    showNotice(e.message, true);
+  }
+}
+$('pl-refresh').onclick = loadPlaylists;
+$('pl-back').onclick = loadPlaylists;
+$('pl-play-all').onclick = () => {
+  if (!currentPlaylistTracks.length) return;
+  api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: 0 }) });
+};
+
+// Queue buttons
+$('queue-clear').onclick = () => api('/api/queue/clear', { method: 'POST' }).catch(() => {});
+$('queue-radio').onclick = async () => {
+  const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
+  if (!cur) return showNotice('Play a song first to start a similar radio', true);
+  showNotice('Loading similar tracks...');
+  try {
+    const data = await api('/api/radio?video_id=' + encodeURIComponent(cur.id));
+    const more = (data.tracks || []).filter(t => t.id !== cur.id);
+    await api('/api/queue/append', { method: 'POST', body: JSON.stringify({ tracks: more }) });
+    showNotice(`Added ${more.length} radio tracks to queue`);
+  } catch (e) {
+    showNotice(e.message, true);
+  }
+};
+
+// Settings
+async function loadSettings() {
+  try {
+    const st = await api('/api/settings/status');
+    $('cookie-status').textContent = st.has_cookies ? 'Configured (YouTube Music linked)' : 'Not configured';
+    $('cookie-status').style.color = st.has_cookies ? 'var(--green)' : 'var(--accent)';
+    const mb = (st.cache_bytes / 1024 / 1024).toFixed(1);
+    $('server-info').textContent = `yt-dlp: ${st.ytdlp_version} · Cached audio files: ${st.cache_files} (${mb} MB / ${st.cache_max_mb} MB max)`;
+  } catch (e) {
+    showNotice(e.message, true);
+  }
+}
+$('save-cookies').onclick = async () => {
+  const raw = $('cookies-input').value.trim();
+  if (!raw) return showNotice('Please paste cookies first', true);
+  showNotice('Verifying cookies with YouTube Music...');
+  try {
+    await api('/api/settings/cookies', { method: 'POST', body: JSON.stringify({ cookies: raw }) });
+    $('cookies-input').value = '';
+    showNotice('Cookies verified and saved! You can now open Liked Music & Playlists.');
+    loadSettings();
+  } catch (e) {
+    showNotice('Cookie verification failed: ' + e.message, true);
+  }
+};
+$('clear-cookies').onclick = async () => {
+  await api('/api/settings/cookies', { method: 'DELETE' });
+  showNotice('Cookies removed.');
+  loadSettings();
+};
+$('clear-cache').onclick = async () => {
+  const r = await api('/api/cache/clear', { method: 'POST' });
+  showNotice(`Cleared ${r.removed} cached audio files.`);
+  loadSettings();
+};
+
+// Tabs
+document.querySelectorAll('.tab').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const tab = btn.dataset.tab;
+    ['search', 'liked', 'playlists', 'queue', 'settings'].forEach(t => {
+      $('tab-' + t).style.display = (t === tab) ? 'block' : 'none';
+    });
+    if (tab === 'liked' && !likedTracks.length) loadLiked();
+    if (tab === 'playlists') loadPlaylists();
+    if (tab === 'settings') loadSettings();
+  };
+});
+
+// Auth modal
+$('token-submit').onclick = async () => {
+  const tok = $('token-input').value.trim();
+  try {
+    await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ token: tok }) });
+    $('auth-modal').style.display = 'none';
+    connectWS();
+  } catch (e) {
+    alert('Invalid token');
+  }
+};
+
+function connectWS() {
+  if (ws) { try { ws.close(); } catch {} }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}/ws/web`);
+  ws.onmessage = ev => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'state' && msg.state) {
+        state = msg.state;
+        syncAudioWithState();
+      }
+    } catch {}
+  };
+  ws.onclose = () => setTimeout(connectWS, 3000);
+}
+
+api('/api/state').then(st => {
+  state = st;
+  syncAudioWithState();
+  connectWS();
+}).catch(() => {});
+</script>
+</body>
+</html>

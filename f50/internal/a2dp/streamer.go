@@ -75,6 +75,36 @@ func (s *Streamer) PlayTestChime() error {
 	return s.streamFFmpeg(args)
 }
 
+// PlayTone plays a short notification tone ("hotspot", "cellular", or "error") over A2DP.
+func (s *Streamer) PlayTone(kind string) error {
+	_, _, sampleRate, _, volume, err := s.ep.transportInfo()
+	if err != nil {
+		return err
+	}
+	volGain := float64(volume) / 100.0 * 0.45
+	var f1, f2 int
+	switch kind {
+	case "hotspot":
+		f1, f2 = 587, 880 // rising two-tone
+	case "cellular":
+		f1, f2 = 880, 523 // falling two-tone
+	default:
+		f1, f2 = 330, 262 // low error two-tone
+	}
+	args := []string{
+		"-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:duration=0.22", f1),
+		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:duration=0.35", f2),
+		"-filter_complex", fmt.Sprintf("[0:a][1:a]concat=n=2:v=0:a=1,volume=%.3f", volGain),
+		"-f", "sbc", "-c:a", "sbc",
+		"-ar", strconv.Itoa(sampleRate),
+		"-ac", "2",
+		"-b:a", "328k",
+		"pipe:1",
+	}
+	return s.streamFFmpeg(args)
+}
+
 // PlayInput streams any ffmpeg-supported input (file or HTTP audio stream URL) over A2DP.
 func (s *Streamer) PlayInput(input string) error {
 	_, _, sampleRate, _, volume, err := s.ep.transportInfo()
