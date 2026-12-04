@@ -29,8 +29,10 @@ const (
 // Streamer acquires the BlueZ MediaTransport1 socket and streams ffmpeg SBC frames wrapped in RTP.
 type Streamer struct {
 	ep         *Endpoint
+	playMu     sync.Mutex
 	mu         sync.Mutex
 	cancel     context.CancelFunc
+	done       chan struct{}
 	streaming  bool
 	elapsedSec atomic.Int64
 }
@@ -52,11 +54,18 @@ func (s *Streamer) ElapsedSec() int {
 func (s *Streamer) Stop() {
 	s.mu.Lock()
 	cancel := s.cancel
+	done := s.done
 	s.cancel = nil
 	s.streaming = false
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
 	}
 }
 
@@ -144,17 +153,24 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 	}
 	s.Stop()
 
+	s.playMu.Lock()
+	defer s.playMu.Unlock()
+
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	s.mu.Lock()
 	s.cancel = cancel
+	s.done = done
 	s.streaming = true
 	s.mu.Unlock()
 	s.elapsedSec.Store(0)
+	defer func() {
+		cancel()
+		s.clearStreaming(done)
+	}()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 	if err != nil {
-		cancel()
-		s.clearStreaming()
 		return false, err
 	}
 	if bearerToken != "" {
@@ -164,14 +180,13 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 	httpClient := &http.Client{Timeout: 0}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		cancel()
-		s.clearStreaming()
+		if ctx.Err() != nil {
+			return false, nil
+		}
 		return false, fmt.Errorf("fetch stream: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		cancel()
-		s.clearStreaming()
 		return false, fmt.Errorf("stream HTTP %d", resp.StatusCode)
 	}
 
@@ -187,51 +202,65 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 		"-b:a", "328k",
 		"pipe:1",
 	}
-	return s.streamFFmpegWithContext(ctx, cancel, args, resp.Body)
+	return s.streamFFmpegWithContext(ctx, args, resp.Body)
 }
 
-func (s *Streamer) clearStreaming() {
+func (s *Streamer) clearStreaming(done chan struct{}) {
 	s.mu.Lock()
-	s.streaming = false
-	s.cancel = nil
+	if s.done == done {
+		s.streaming = false
+		s.cancel = nil
+		s.done = nil
+	}
 	s.mu.Unlock()
+	close(done)
 }
 
 func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
 	s.Stop()
+
+	s.playMu.Lock()
+	defer s.playMu.Unlock()
+
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	s.mu.Lock()
 	s.cancel = cancel
+	s.done = done
 	s.streaming = true
 	s.mu.Unlock()
 	s.elapsedSec.Store(0)
-	_, err := s.streamFFmpegWithContext(ctx, cancel, ffmpegArgs, nil)
+	defer func() {
+		cancel()
+		s.clearStreaming(done)
+	}()
+
+	_, err := s.streamFFmpegWithContext(ctx, ffmpegArgs, nil)
 	return err
 }
 
-func (s *Streamer) streamFFmpegWithContext(ctx context.Context, cancel context.CancelFunc, ffmpegArgs []string, stdin io.Reader) (bool, error) {
-	defer cancel()
-
+func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []string, stdin io.Reader) (bool, error) {
 	conn, tPath, sampleRate, _, _, err := s.ep.transportInfo()
 	if err != nil {
-		s.clearStreaming()
 		return false, err
 	}
 
-	// Acquire the BlueZ MediaTransport1 L2CAP socket FD.
+	// Acquire the BlueZ MediaTransport1 L2CAP socket FD (retry once if previous Release is still settling).
 	obj := conn.Object(bluezService, tPath)
 	var fd dbus.UnixFD
 	var readMTU, writeMTU uint16
 	if err := obj.Call("org.bluez.MediaTransport1.Acquire", 0).Store(&fd, &readMTU, &writeMTU); err != nil {
-		s.clearStreaming()
-		return false, fmt.Errorf("acquire A2DP transport: %w", err)
+		_ = obj.Call("org.bluez.MediaTransport1.Release", 0).Err
+		time.Sleep(150 * time.Millisecond)
+		if err2 := obj.Call("org.bluez.MediaTransport1.Acquire", 0).Store(&fd, &readMTU, &writeMTU); err2 != nil {
+			return false, fmt.Errorf("acquire A2DP transport: %w", err2)
+		}
 	}
 	rawFD := int(fd)
 
 	defer func() {
 		_ = syscall.Close(rawFD)
 		_ = obj.Call("org.bluez.MediaTransport1.Release", 0).Err
-		s.clearStreaming()
 	}()
 
 	cmd := exec.CommandContext(ctx, "ffmpeg", ffmpegArgs...)
