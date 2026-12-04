@@ -64,7 +64,7 @@ func main() {
 
 	ytmClient := ytm.NewClient(configDir, *helperPath)
 	cacheMgr := cache.NewManager(cacheDir, *cacheMB, ytmClient.CookiesPath)
-	playHub := hub.NewHub(cacheMgr)
+	playHub := hub.NewHub(cacheMgr, filepath.Join(configDir, "player_state.json"))
 
 	authCheck := func(r *http.Request) bool {
 		if *token == "" {

@@ -3,6 +3,8 @@ package hub
 import (
 	"encoding/json"
 	"log"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -60,32 +62,92 @@ func (c *webClient) sendJSON(v any) error {
 	return c.ws.WriteJSON(v)
 }
 
-type Hub struct {
-	mu       sync.Mutex
-	cacheMgr *cache.Manager
+type persistedState struct {
+	PreferredTarget string      `json:"preferred_target"`
+	Volume          int         `json:"volume"`
+	Queue           []ytm.Track `json:"queue,omitempty"`
+	Index           int         `json:"index"`
+}
 
-	target   string
-	queue    []ytm.Track
-	index    int
-	status   string
-	position int
-	volume   int
+type Hub struct {
+	mu        sync.Mutex
+	cacheMgr  *cache.Manager
+	stateFile string
+
+	target          string
+	preferredTarget string
+	queue           []ytm.Track
+	index           int
+	status          string
+	position        int
+	volume          int
 
 	devices    map[string]*deviceConn
 	webClients map[*webClient]bool
 }
 
-func NewHub(cacheMgr *cache.Manager) *Hub {
-	return &Hub{
-		cacheMgr:   cacheMgr,
-		target:     "web",
-		queue:      []ytm.Track{},
-		index:      -1,
-		status:     "idle",
-		volume:     80,
-		devices:    map[string]*deviceConn{},
-		webClients: map[*webClient]bool{},
+func NewHub(cacheMgr *cache.Manager, stateFile string) *Hub {
+	h := &Hub{
+		cacheMgr:        cacheMgr,
+		stateFile:       stateFile,
+		target:          "web",
+		preferredTarget: "web",
+		queue:           []ytm.Track{},
+		index:           -1,
+		status:          "idle",
+		volume:          80,
+		devices:         map[string]*deviceConn{},
+		webClients:      map[*webClient]bool{},
 	}
+	h.loadState()
+	return h
+}
+
+func (h *Hub) loadState() {
+	if h.stateFile == "" {
+		return
+	}
+	b, err := os.ReadFile(h.stateFile)
+	if err != nil {
+		return
+	}
+	var ps persistedState
+	if json.Unmarshal(b, &ps) != nil {
+		return
+	}
+	if ps.PreferredTarget != "" {
+		h.preferredTarget = ps.PreferredTarget
+	}
+	if ps.Volume >= 0 && ps.Volume <= 100 {
+		h.volume = ps.Volume
+	}
+	if len(ps.Queue) > 0 {
+		h.queue = ps.Queue
+		if ps.Index >= 0 && ps.Index < len(h.queue) {
+			h.index = ps.Index
+		} else {
+			h.index = 0
+		}
+	}
+	log.Printf("hub: restored state (preferred_target=%s, volume=%d, queue=%d)", h.preferredTarget, h.volume, len(h.queue))
+}
+
+func (h *Hub) saveStateLocked() {
+	if h.stateFile == "" {
+		return
+	}
+	ps := persistedState{
+		PreferredTarget: h.preferredTarget,
+		Volume:          h.volume,
+		Queue:           h.queue,
+		Index:           h.index,
+	}
+	b, err := json.MarshalIndent(ps, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(h.stateFile), 0755)
+	_ = os.WriteFile(h.stateFile, b, 0644)
 }
 
 func (h *Hub) Snapshot() StateSnapshot {
@@ -167,9 +229,13 @@ func (h *Hub) RegisterDevice(id, name string, ws *websocket.Conn) {
 		_ = old.ws.Close()
 	}
 	h.devices[id] = dc
+	// Auto-select this device if it matches the saved preferred target
+	if h.preferredTarget == id {
+		h.target = id
+	}
 	h.broadcastLocked()
 	h.mu.Unlock()
-	log.Printf("hub: device connected id=%s name=%s", id, name)
+	log.Printf("hub: device connected id=%s name=%s (target=%s preferred=%s)", id, name, h.target, h.preferredTarget)
 
 	defer func() {
 		h.mu.Lock()
@@ -304,6 +370,8 @@ func (h *Hub) SetTarget(target string) bool {
 		}
 	}
 	h.target = target
+	h.preferredTarget = target
+	h.saveStateLocked()
 	shouldDispatch := target != "web" && h.index >= 0 && h.index < len(h.queue) && h.status == "playing"
 	idx := h.index
 	pos := h.position
@@ -329,6 +397,7 @@ func (h *Hub) SetQueue(tracks []ytm.Track, startIndex int) {
 	}
 	h.index = startIndex
 	h.position = 0
+	h.saveStateLocked()
 	h.broadcastLocked()
 	h.mu.Unlock()
 
@@ -344,6 +413,7 @@ func (h *Hub) AppendQueue(tracks []ytm.Track) {
 	if wasEmpty && len(h.queue) > 0 {
 		h.index = 0
 	}
+	h.saveStateLocked()
 	h.broadcastLocked()
 	h.mu.Unlock()
 }
@@ -354,6 +424,7 @@ func (h *Hub) ClearQueue() {
 	h.index = -1
 	h.status = "idle"
 	h.position = 0
+	h.saveStateLocked()
 	if h.target != "web" {
 		if dc, ok := h.devices[h.target]; ok {
 			go dc.sendJSON(map[string]any{"type": "stop"})
@@ -372,6 +443,7 @@ func (h *Hub) PlayIndex(idx, startSec int) {
 	h.index = idx
 	h.position = startSec
 	h.status = "playing"
+	h.saveStateLocked()
 	track := h.queue[idx]
 	target := h.target
 	var dc *deviceConn
@@ -478,6 +550,7 @@ func (h *Hub) Command(action string, value int) {
 			value = 100
 		}
 		h.volume = value
+		h.saveStateLocked()
 		if dc != nil {
 			go dc.sendJSON(map[string]any{"type": "set_volume", "volume": value})
 		}

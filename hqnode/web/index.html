@@ -284,6 +284,19 @@ let likedTracks = [];
 let currentPlaylistTracks = [];
 let seeking = false;
 let ws = null;
+let viewState = { tab: 'search', lib: 'albums', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
+
+function saveViewState(patch) {
+  Object.assign(viewState, patch || {});
+  try { localStorage.setItem('hqnode_view_state', JSON.stringify(viewState)); } catch {}
+}
+
+function loadViewState() {
+  try {
+    const raw = localStorage.getItem('hqnode_view_state');
+    if (raw) Object.assign(viewState, JSON.parse(raw));
+  } catch {}
+}
 
 function fmtTime(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
@@ -478,6 +491,8 @@ $('seek-bar').onchange = e => {
 async function doSearch() {
   const q = $('search-input').value.trim();
   if (!q) return;
+  const flt = $('search-filter').value;
+  saveViewState({ tab: 'search', q, filter: flt });
   showNotice('Searching...');
   try {
     if (q.includes('list=')) {
@@ -487,7 +502,6 @@ async function doSearch() {
         api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: data.tracks, index: idx }) });
       });
     } else {
-      const flt = $('search-filter').value;
       const data = await api(`/api/search?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(flt)}`);
       showNotice('');
       renderTrackList($('search-results'), data.tracks || [], idx => {
@@ -534,6 +548,7 @@ function resetLibraryContainers() {
 
 async function loadLibrary(kind) {
   if (kind) currentLibTab = kind;
+  saveViewState({ tab: 'playlists', lib: currentLibTab, detailType: '', detailId: '', detailTitle: '' });
   document.querySelectorAll('.subtab').forEach(b => {
     b.classList.toggle('active', b.dataset.lib === currentLibTab);
   });
@@ -622,6 +637,7 @@ function renderAlbumGrid(grid, albums) {
 }
 
 async function openAlbum(id, title) {
+  saveViewState({ tab: 'playlists', lib: currentLibTab, detailType: 'album', detailId: id, detailTitle: title });
   showNotice('Loading album "' + title + '"...');
   try {
     const data = await api('/api/album?id=' + encodeURIComponent(id));
@@ -640,6 +656,7 @@ async function openAlbum(id, title) {
 }
 
 async function openArtist(id, name) {
+  saveViewState({ tab: 'playlists', lib: currentLibTab, detailType: 'artist', detailId: id, detailTitle: name });
   showNotice('Loading artist "' + name + '"...');
   try {
     const data = await api('/api/artist?id=' + encodeURIComponent(id));
@@ -663,6 +680,7 @@ async function openArtist(id, name) {
 }
 
 async function openPlaylist(id, title) {
+  saveViewState({ tab: 'playlists', lib: currentLibTab, detailType: 'playlist', detailId: id, detailTitle: title });
   showNotice('Loading playlist "' + title + '"...');
   try {
     const data = await api('/api/playlist?id=' + encodeURIComponent(id));
@@ -746,18 +764,38 @@ $('clear-cache').onclick = async () => {
 };
 
 // Tabs
+function switchTab(tab, fromRestore) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  ['search', 'liked', 'playlists', 'queue', 'settings'].forEach(t => {
+    $('tab-' + t).style.display = (t === tab) ? 'block' : 'none';
+  });
+  if (!fromRestore) saveViewState({ tab });
+  if (tab === 'search' && fromRestore && viewState.q) {
+    $('search-input').value = viewState.q;
+    $('search-filter').value = viewState.filter || 'songs';
+    doSearch();
+  } else if (tab === 'liked' && (!likedTracks.length || fromRestore)) {
+    loadLiked();
+  } else if (tab === 'playlists') {
+    if (fromRestore && viewState.lib) {
+      currentLibTab = viewState.lib;
+      document.querySelectorAll('.subtab').forEach(b => b.classList.toggle('active', b.dataset.lib === currentLibTab));
+    }
+    if (fromRestore && viewState.detailType && viewState.detailId) {
+      if (viewState.detailType === 'album') openAlbum(viewState.detailId, viewState.detailTitle || '');
+      else if (viewState.detailType === 'artist') openArtist(viewState.detailId, viewState.detailTitle || '');
+      else if (viewState.detailType === 'playlist') openPlaylist(viewState.detailId, viewState.detailTitle || '');
+      else loadLibrary(currentLibTab);
+    } else {
+      loadLibrary(currentLibTab);
+    }
+  } else if (tab === 'settings') {
+    loadSettings();
+  }
+}
+
 document.querySelectorAll('.tab').forEach(btn => {
-  btn.onclick = () => {
-    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    const tab = btn.dataset.tab;
-    ['search', 'liked', 'playlists', 'queue', 'settings'].forEach(t => {
-      $('tab-' + t).style.display = (t === tab) ? 'block' : 'none';
-    });
-    if (tab === 'liked' && !likedTracks.length) loadLiked();
-    if (tab === 'playlists') loadPlaylists();
-    if (tab === 'settings') loadSettings();
-  };
+  btn.onclick = () => switchTab(btn.dataset.tab, false);
 });
 
 // Auth modal
@@ -766,7 +804,7 @@ $('token-submit').onclick = async () => {
   try {
     await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ token: tok }) });
     $('auth-modal').style.display = 'none';
-    connectWS();
+    initApp();
   } catch (e) {
     alert('Invalid token');
   }
@@ -788,11 +826,17 @@ function connectWS() {
   ws.onclose = () => setTimeout(connectWS, 3000);
 }
 
-api('/api/state').then(st => {
-  state = st;
-  syncAudioWithState();
-  connectWS();
-}).catch(() => {});
+function initApp() {
+  loadViewState();
+  api('/api/state').then(st => {
+    state = st;
+    syncAudioWithState();
+    connectWS();
+    switchTab(viewState.tab || 'search', true);
+  }).catch(() => {});
+}
+
+initApp();
 </script>
 </body>
 </html>
