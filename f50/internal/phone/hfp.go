@@ -302,17 +302,29 @@ func (s *HFPServer) handleATCommand(mac, cmd string, send func(...string)) {
 		s.lastDialed = num
 		s.mu.Unlock()
 
-		// Acknowledge briefly as outgoing call, then hang up cleanly so the car UI exits the call screen.
+		// Signal outgoing call; wait briefly for onDial (so Calls/och.vcf can be updated before hangup),
+		// then cycle active -> ended so Tesla automatically refreshes its Recent Calls list via PBAP!
 		send("OK")
 		send("+CIEV: 3,2")
 		go func() {
-			time.Sleep(400 * time.Millisecond)
+			done := make(chan struct{})
+			if s.onDial != nil && num != "" {
+				go func() {
+					s.onDial(mac, num)
+					close(done)
+				}()
+			} else {
+				close(done)
+			}
+			select {
+			case <-done:
+			case <-time.After(4 * time.Second):
+			}
+			send("+CIEV: 2,1")
 			send("+CIEV: 3,0")
+			time.Sleep(150 * time.Millisecond)
+			send("+CIEV: 2,0")
 		}()
-
-		if s.onDial != nil && num != "" {
-			go s.onDial(mac, num)
-		}
 
 	case strings.HasPrefix(upper, "AT+BLDN"):
 		s.mu.Lock()

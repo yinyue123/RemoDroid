@@ -1,6 +1,7 @@
 package hqclient
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -8,12 +9,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"f50-bt/internal/a2dp"
+	"f50-bt/internal/phone"
 )
 
 const ConfigFile = "/etc/f50-bt/hqnode.json"
@@ -40,9 +43,16 @@ type Status struct {
 	LastError  string `json:"last_error,omitempty"`
 }
 
+type catalogEntry struct {
+	Kind  string
+	ID    string
+	Title string
+}
+
 type Client struct {
 	ep         *a2dp.Endpoint
 	avrcp      *a2dp.AVRCPPlayer
+	pbap       *phone.PBAPServer
 	getNetMode func() string
 	onNotify   func(string)
 
@@ -61,16 +71,20 @@ type Client struct {
 	basePos    int
 	playGen    uint64
 	lastErr    string
+	catalog    map[string]catalogEntry
+	callCount  int
 
 	reconnectCh chan struct{}
 }
 
-func NewClient(ep *a2dp.Endpoint, getNetMode func() string, onNotify func(string)) *Client {
+func NewClient(ep *a2dp.Endpoint, pbap *phone.PBAPServer, getNetMode func() string, onNotify func(string)) *Client {
 	c := &Client{
 		ep:          ep,
+		pbap:        pbap,
 		getNetMode:  getNetMode,
 		onNotify:    onNotify,
 		playStatus:  "idle",
+		catalog:     map[string]catalogEntry{},
 		reconnectCh: make(chan struct{}, 1),
 		cfg: Config{
 			DeviceID:   "f50",
@@ -296,6 +310,7 @@ func (c *Client) runLoop() {
 		if c.onNotify != nil {
 			c.onNotify("Connected to HQNode: " + cfg.ServerURL)
 		}
+		go c.SyncCatalog()
 
 		c.serveConn(ws)
 
@@ -511,6 +526,204 @@ func (c *Client) OnBluetoothDisconnected() {
 		c.ep.Stop()
 		c.pushState()
 	}
+}
+
+// SyncCatalog pulls YouTube Music Playlists, Albums, and Artists from HQNode
+// and populates them into F50's Bluetooth PBAP Contacts (pb.vcf).
+func (c *Client) SyncCatalog() {
+	if c.pbap == nil {
+		return
+	}
+	c.mu.Lock()
+	cfg := c.cfg
+	c.mu.Unlock()
+	if cfg.ServerURL == "" {
+		return
+	}
+
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(cfg.ServerURL, "/")+"/api/device/catalog", nil)
+	if err != nil {
+		return
+	}
+	if cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	}
+	hc := &http.Client{Timeout: 35 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		log.Printf("hqclient: SyncCatalog request failed: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		log.Printf("hqclient: SyncCatalog HTTP %d", resp.StatusCode)
+		return
+	}
+
+	var data struct {
+		Playlists []struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+		} `json:"playlists"`
+		Albums []struct {
+			ID     string `json:"id"`
+			Title  string `json:"title"`
+			Artist string `json:"artist"`
+		} `json:"albums"`
+		Artists []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"artists"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		log.Printf("hqclient: SyncCatalog decode error: %v", err)
+		return
+	}
+
+	newMap := map[string]catalogEntry{}
+	var contacts []phone.Contact
+
+	for i, p := range data.Playlists {
+		if i >= 99 {
+			break
+		}
+		num := fmt.Sprintf("%d", 2001+i)
+		newMap[num] = catalogEntry{Kind: "playlist", ID: p.ID, Title: p.Title}
+		contacts = append(contacts, phone.Contact{
+			Name:   "[歌单] " + p.Title,
+			Number: num,
+		})
+	}
+	for i, a := range data.Albums {
+		if i >= 99 {
+			break
+		}
+		num := fmt.Sprintf("%d", 3001+i)
+		newMap[num] = catalogEntry{Kind: "album", ID: a.ID, Title: a.Title}
+		contacts = append(contacts, phone.Contact{
+			Name:   "[专辑] " + a.Title,
+			Number: num,
+		})
+	}
+	for i, ar := range data.Artists {
+		if i >= 99 {
+			break
+		}
+		num := fmt.Sprintf("%d", 4001+i)
+		newMap[num] = catalogEntry{Kind: "artist", ID: ar.ID, Title: ar.Name}
+		contacts = append(contacts, phone.Contact{
+			Name:   "[歌手] " + ar.Name,
+			Number: num,
+		})
+	}
+
+	c.mu.Lock()
+	c.catalog = newMap
+	c.mu.Unlock()
+	c.pbap.SetContacts(contacts)
+	log.Printf("hqclient: synced catalog to PBAP Contacts (playlists=%d albums=%d artists=%d)",
+		len(data.Playlists), len(data.Albums), len(data.Artists))
+}
+
+// HandleDial processes car HFP dials for catalog items (2xxx/3xxx/4xxx -> open & update Calls list)
+// and track entries (5xxx -> play specific track from the opened album/playlist).
+// Returns true if the number was handled by HQNode.
+func (c *Client) HandleDial(number string) bool {
+	c.mu.Lock()
+	cfg := c.cfg
+	entry, isCatalog := c.catalog[number]
+	callCount := c.callCount
+	c.mu.Unlock()
+
+	if cfg.ServerURL == "" {
+		return false
+	}
+
+	// 2xxx / 3xxx / 4xxx: Open playlist / album / artist -> start playing & populate Calls (och.vcf)
+	if isCatalog {
+		log.Printf("hqclient: dial %s -> opening %s %q (%s)", number, entry.Kind, entry.Title, entry.ID)
+		c.postJSON(cfg, "/api/player/target", map[string]any{"target": cfg.DeviceID}, nil)
+
+		var openResp struct {
+			Title  string `json:"title"`
+			Tracks []struct {
+				ID     string `json:"id"`
+				Title  string `json:"title"`
+				Artist string `json:"artist"`
+			} `json:"tracks"`
+		}
+		if err := c.postJSON(cfg, "/api/device/open", map[string]any{
+			"kind": entry.Kind,
+			"id":   entry.ID,
+		}, &openResp); err != nil {
+			log.Printf("hqclient: open %s failed: %v", entry.ID, err)
+			return true
+		}
+
+		var callItems []phone.Contact
+		for i, t := range openResp.Tracks {
+			if i >= 99 {
+				break
+			}
+			label := fmt.Sprintf("%02d %s", i+1, t.Title)
+			if t.Artist != "" {
+				label += " - " + t.Artist
+			}
+			callItems = append(callItems, phone.Contact{
+				Name:   label,
+				Number: fmt.Sprintf("%d", 5001+i),
+			})
+		}
+		c.mu.Lock()
+		c.callCount = len(callItems)
+		c.mu.Unlock()
+		if c.pbap != nil {
+			c.pbap.SetRecentCalls(callItems)
+		}
+		if c.onNotify != nil {
+			c.onNotify(fmt.Sprintf("Loaded %q (%d tracks) into Car Calls", entry.Title, len(callItems)))
+		}
+		return true
+	}
+
+	// 5xxx: Dialed a track from the Car Calls (och.vcf) list -> jump straight to that track
+	if strings.HasPrefix(number, "5") && len(number) == 4 {
+		n, err := strconv.Atoi(number)
+		if err == nil && n >= 5001 && (callCount == 0 || n-5001 < callCount) {
+			idx := n - 5001
+			log.Printf("hqclient: dial %s -> playing track index %d", number, idx)
+			c.postJSON(cfg, "/api/player/target", map[string]any{"target": cfg.DeviceID}, nil)
+			_ = c.postJSON(cfg, "/api/player/play", map[string]any{"index": idx, "position": 0}, nil)
+			return true
+		}
+	}
+
+	return false
+}
+
+func (c *Client) postJSON(cfg Config, path string, body any, out any) error {
+	b, _ := json.Marshal(body)
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(cfg.ServerURL, "/")+path, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	}
+	hc := &http.Client{Timeout: 25 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
 }
 
 func buildWSURL(cfg Config) (string, error) {

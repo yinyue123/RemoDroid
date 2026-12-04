@@ -48,8 +48,8 @@ func main() {
 	ep := a2dp.NewEndpoint()
 	bt := bluetooth.NewManager()
 	netMgr := netmode.NewManager(bt.SetNotice)
-	hqCli := hqclient.NewClient(ep, netMgr.Mode, bt.SetNotice)
 	pbapSrv := phone.NewPBAPServer()
+	hqCli := hqclient.NewClient(ep, pbapSrv, netMgr.Mode, bt.SetNotice)
 
 	var hfpSrv *phone.HFPServer
 	hfpSrv = phone.NewHFPServer(
@@ -71,7 +71,9 @@ func main() {
 					ep.PlayTone("hotspot")
 				}
 			default:
-				bt.SetNotice(fmt.Sprintf("Dialed %s (use 1001=Cellular, 1002=Phone Hotspot)", number))
+				if !hqCli.HandleDial(number) {
+					bt.SetNotice(fmt.Sprintf("Dialed %s (1001=Cellular, 1002=Hotspot, 2xxx-4xxx=Library, 5xxx=Track)", number))
+				}
 			}
 		},
 		func(mac string) {

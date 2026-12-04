@@ -312,6 +312,62 @@ func main() {
 		writeJSON(w, 200, map[string]any{"tracks": tracks})
 	}))
 
+	// Aggregated catalog for F50 Bluetooth PBAP Contacts (Playlists + Albums + Artists)
+	mux.HandleFunc("/api/device/catalog", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		pls, _ := ytmClient.LibraryPlaylists(40)
+		albums, _ := ytmClient.LibraryAlbums(40)
+		artists, _ := ytmClient.LibraryArtists(40)
+		writeJSON(w, 200, map[string]any{
+			"playlists": pls,
+			"albums":    albums,
+			"artists":   artists,
+		})
+	}))
+
+	// Open a playlist/album/artist from F50 dial, load it into the queue, play track 0, and return tracks for Calls (och.vcf)
+	mux.HandleFunc("/api/device/open", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Kind string `json:"kind"` // playlist, album, artist
+			ID   string `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		var (
+			title  string
+			tracks []ytm.Track
+			err    error
+		)
+		switch req.Kind {
+		case "playlist":
+			title, tracks, err = ytmClient.PlaylistTracks(req.ID, 60)
+		case "album":
+			title, tracks, err = ytmClient.AlbumTracks(req.ID)
+		case "artist":
+			var detail *ytm.ArtistDetail
+			detail, err = ytmClient.ArtistDetail(req.ID)
+			if err == nil && detail != nil {
+				title = detail.Name
+				tracks = detail.Tracks
+			}
+		default:
+			writeJSON(w, 400, map[string]string{"error": "invalid kind"})
+			return
+		}
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(tracks) > 0 {
+			playHub.SetQueue(tracks, 0)
+		}
+		writeJSON(w, 200, map[string]any{
+			"title":  title,
+			"tracks": tracks,
+		})
+	}))
+
 	// Queue & playback control APIs
 	mux.HandleFunc("/api/player/target", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

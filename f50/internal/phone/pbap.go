@@ -75,18 +75,72 @@ const pbapSDPRecord = `<?xml version="1.0" encoding="UTF-8" ?>
 </record>`
 
 // PBAPServer implements BlueZ org.bluez.Profile1 for PBAP PSE (UUID 0000112F).
-// It serves virtual contacts ("自身网络" 1001, "连接手机热点" 1002) over OBEX/RFCOMM.
+// It serves dynamic Contacts (pb.vcf: network switches + YT Music playlists/albums/artists)
+// and dynamic Outgoing Calls (och.vcf: tracks of the currently opened album/playlist/artist).
 type PBAPServer struct {
 	mu         sync.Mutex
 	conn       *dbus.Conn
 	registered bool
 	synced     bool
+	contacts   []Contact
+	calls      []Contact
+	callsTime  time.Time
 }
 
 func NewPBAPServer() *PBAPServer {
-	s := &PBAPServer{}
+	c := make([]Contact, len(DefaultContacts))
+	copy(c, DefaultContacts)
+	s := &PBAPServer{
+		contacts:  c,
+		calls:     []Contact{},
+		callsTime: time.Now(),
+	}
 	go s.registerLoop()
 	return s
+}
+
+// SetContacts replaces the dynamic contacts after DefaultContacts (1001/1002).
+func (s *PBAPServer) SetContacts(extra []Contact) {
+	all := make([]Contact, 0, len(DefaultContacts)+len(extra))
+	all = append(all, DefaultContacts...)
+	for i, c := range extra {
+		c.Handle = fmt.Sprintf("%d.vcf", len(DefaultContacts)+i+1)
+		all = append(all, c)
+	}
+	s.mu.Lock()
+	s.contacts = all
+	s.mu.Unlock()
+	log.Printf("pbap: updated Contacts (pb.vcf) -> %d entries", len(all))
+}
+
+// SetRecentCalls replaces the Outgoing Calls list (och.vcf) with the opened album/playlist tracks.
+func (s *PBAPServer) SetRecentCalls(items []Contact) {
+	list := make([]Contact, len(items))
+	for i, c := range items {
+		c.Handle = fmt.Sprintf("%d.vcf", i+1)
+		list[i] = c
+	}
+	s.mu.Lock()
+	s.calls = list
+	s.callsTime = time.Now()
+	s.mu.Unlock()
+	log.Printf("pbap: updated Calls (och.vcf) -> %d tracks", len(list))
+}
+
+func (s *PBAPServer) getContacts() []Contact {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Contact, len(s.contacts))
+	copy(out, s.contacts)
+	return out
+}
+
+func (s *PBAPServer) getCalls() ([]Contact, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Contact, len(s.calls))
+	copy(out, s.calls)
+	return out, s.callsTime
 }
 
 func (s *PBAPServer) Status() (registered, synced bool) {
@@ -404,14 +458,21 @@ func (s *PBAPServer) handlePBAPGet(sess *obexSession, hdrs obexHeaders) (respPkt
 
 	isMainPB := strings.Contains(fullPath, "pb") && !strings.Contains(fullPath, "ich") &&
 		!strings.Contains(fullPath, "och") && !strings.Contains(fullPath, "mch") && !strings.Contains(fullPath, "cch")
+	isCalls := strings.Contains(fullPath, "och") || strings.Contains(fullPath, "cch")
 
-	log.Printf("pbap [%s]: GET type=%q path=%q maxList=%d v30=%v", sess.mac, hdrs.mediaType, fullPath, maxListCount, vcard30)
+	contacts := s.getContacts()
+	calls, callsTime := s.getCalls()
+
+	log.Printf("pbap [%s]: GET type=%q path=%q maxList=%d v30=%v (contacts=%d calls=%d)",
+		sess.mac, hdrs.mediaType, fullPath, maxListCount, vcard30, len(contacts), len(calls))
 
 	// MaxListCount == 0 -> client is querying PhonebookSize only
 	if maxListCount == 0 {
 		size := uint16(0)
 		if isMainPB {
-			size = uint16(len(DefaultContacts))
+			size = uint16(len(contacts))
+		} else if isCalls {
+			size = uint16(len(calls))
 		}
 		var app bytes.Buffer
 		// Tag 0x08: PhonebookSize (2 bytes)
@@ -423,22 +484,32 @@ func (s *PBAPServer) handlePBAPGet(sess *obexSession, hdrs obexHeaders) (respPkt
 	switch hdrs.mediaType {
 	case "x-bt/phonebook":
 		if isMainPB {
-			data = buildAllVCards(vcard30)
+			data = buildAllVCards(contacts, vcard30)
 			s.mu.Lock()
 			s.synced = true
 			s.mu.Unlock()
+		} else if isCalls {
+			data = buildCallHistoryVCards(calls, callsTime, vcard30)
 		}
 	case "x-bt/vcard-listing":
 		if isMainPB {
-			data = buildVCardListing()
+			data = buildVCardListing(contacts)
+		} else if isCalls {
+			data = buildVCardListing(calls)
 		} else {
 			data = []byte(`<?xml version="1.0"?><!DOCTYPE vcard-listing SYSTEM "vcard-listing.dtd"><vCard-listing version="1.0"></vCard-listing>`)
 		}
 	case "x-bt/vcard":
-		data = buildSingleVCard(hdrs.name, vcard30)
+		if isCalls {
+			data = buildSingleVCard(calls, hdrs.name, vcard30)
+		} else {
+			data = buildSingleVCard(contacts, hdrs.name, vcard30)
+		}
 	default:
 		if isMainPB {
-			data = buildAllVCards(vcard30)
+			data = buildAllVCards(contacts, vcard30)
+		} else if isCalls {
+			data = buildCallHistoryVCards(calls, callsTime, vcard30)
 		}
 	}
 
@@ -503,15 +574,34 @@ func formatVCard(c Contact, v30 bool) string {
 	)
 }
 
-func buildAllVCards(v30 bool) []byte {
+func buildAllVCards(list []Contact, v30 bool) []byte {
 	var b strings.Builder
-	for _, c := range DefaultContacts {
+	for _, c := range list {
 		b.WriteString(formatVCard(c, v30))
 	}
 	return []byte(b.String())
 }
 
-func buildSingleVCard(handle string, v30 bool) []byte {
+func buildCallHistoryVCards(list []Contact, baseTime time.Time, v30 bool) []byte {
+	var b strings.Builder
+	for i, c := range list {
+		ts := baseTime.Add(-time.Duration(i) * time.Minute).Format("20060102T150405")
+		if v30 {
+			b.WriteString(fmt.Sprintf(
+				"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:%s\r\nN:%s;;;;\r\nTEL;TYPE=CELL:%s\r\nX-IRMC-CALL-DATETIME;DIALED:%s\r\nEND:VCARD\r\n",
+				c.Name, c.Name, c.Number, ts,
+			))
+		} else {
+			b.WriteString(fmt.Sprintf(
+				"BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-8:%s\r\nN;CHARSET=UTF-8:%s;;;;\r\nTEL;CELL:%s\r\nX-IRMC-CALL-DATETIME;DIALED:%s\r\nEND:VCARD\r\n",
+				c.Name, c.Name, c.Number, ts,
+			))
+		}
+	}
+	return []byte(b.String())
+}
+
+func buildSingleVCard(list []Contact, handle string, v30 bool) []byte {
 	base := strings.ToLower(handle)
 	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
 		base = base[idx+1:]
@@ -519,7 +609,7 @@ func buildSingleVCard(handle string, v30 bool) []byte {
 	if base == "0.vcf" {
 		return []byte(formatVCard(Contact{Handle: "0.vcf", Name: "F50", Number: "1001"}, v30))
 	}
-	for _, c := range DefaultContacts {
+	for _, c := range list {
 		if strings.ToLower(c.Handle) == base {
 			return []byte(formatVCard(c, v30))
 		}
@@ -527,11 +617,12 @@ func buildSingleVCard(handle string, v30 bool) []byte {
 	return nil
 }
 
-func buildVCardListing() []byte {
+func buildVCardListing(list []Contact) []byte {
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0"?><!DOCTYPE vcard-listing SYSTEM "vcard-listing.dtd"><vCard-listing version="1.0">`)
-	for _, c := range DefaultContacts {
-		b.WriteString(fmt.Sprintf(`<card handle="%s" name="%s"/>`, c.Handle, c.Name))
+	for _, c := range list {
+		escName := strings.NewReplacer(`&`, `&amp;`, `"`, `&quot;`, `<`, `&lt;`, `>`, `&gt;`).Replace(c.Name)
+		b.WriteString(fmt.Sprintf(`<card handle="%s" name="%s"/>`, c.Handle, escName))
 	}
 	b.WriteString(`</vCard-listing>`)
 	return []byte(b.String())
