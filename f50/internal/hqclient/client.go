@@ -629,11 +629,16 @@ func (c *Client) GeminiWSInfo() (string, string, error) {
 // SyncCatalog pulls YouTube Music Playlists, Albums, and Artists from HQNode
 // and populates them into F50's Bluetooth PBAP Contacts (pb.vcf).
 func (c *Client) SyncCatalog() {
+	c.SyncCatalogMode("library")
+}
+
+// SyncCatalogMode switches F50's PBAP Contacts to the requested mode ("home", "explore", or "library").
+func (c *Client) SyncCatalogMode(mode string) {
 	if c.pbap == nil {
 		return
 	}
 	for attempt := 1; attempt <= 3; attempt++ {
-		if c.syncCatalogOnce() {
+		if c.syncCatalogOnce(mode) {
 			return
 		}
 		if attempt < 3 {
@@ -642,7 +647,7 @@ func (c *Client) SyncCatalog() {
 	}
 }
 
-func (c *Client) syncCatalogOnce() bool {
+func (c *Client) syncCatalogOnce(mode string) bool {
 	c.mu.Lock()
 	cfg := c.cfg
 	c.mu.Unlock()
@@ -650,7 +655,11 @@ func (c *Client) syncCatalogOnce() bool {
 		return true
 	}
 
-	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(cfg.ServerURL, "/")+"/api/device/catalog", nil)
+	endpoint := strings.TrimRight(cfg.ServerURL, "/") + "/api/device/catalog"
+	if mode != "" && mode != "library" {
+		endpoint += "?mode=" + url.QueryEscape(mode)
+	}
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return false
 	}
@@ -870,7 +879,18 @@ func (c *Client) HandleDial(number string) bool {
 		return false
 	}
 
-	// 2xxx / 3xxx / 4xxx: Open playlist / album / artist -> start playing & populate Calls (och.vcf)
+	// 1011=Home, 1012=Explore, 1013=Library: quick mode switch at top of Contacts
+	if mode, ok := map[string]string{
+		"1011": "home",
+		"1012": "explore",
+		"1013": "library",
+	}[number]; ok {
+		entry = catalogEntry{Kind: mode, ID: "", Title: strings.ToUpper(mode[:1]) + mode[1:]}
+		isCatalog = true
+		go c.SyncCatalogMode(mode)
+	}
+
+	// 1011-1013 / 2xxxxxx-4xxxxxx: Open home/explore/library/playlist/album/artist -> start playing & populate Calls (och.vcf)
 	if isCatalog {
 		prevSeq := c.ep.PlaybackSeq()
 		log.Printf("hqclient: dial %s -> opening %s %q (%s)", number, entry.Kind, entry.Title, entry.ID)

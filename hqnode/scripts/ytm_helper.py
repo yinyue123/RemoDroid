@@ -61,6 +61,72 @@ def normalize_track(item):
     }
 
 
+def normalize_shelf_item(item):
+    if not isinstance(item, dict):
+        return None
+    title = item.get("title") or item.get("artist") or item.get("name") or ""
+    thumb = pick_thumbnail(item)
+    artists = item.get("artists") or []
+    artist_names = [a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")]
+    artist_str = ", ".join(artist_names)
+
+    vid = item.get("videoId")
+    if vid:
+        album_obj = item.get("album")
+        album = album_obj.get("name", "") if isinstance(album_obj, dict) else ""
+        dur = item.get("duration_seconds") or parse_duration(item.get("duration") or item.get("length"))
+        sub = artist_str or item.get("views") or ""
+        return {
+            "kind": "track",
+            "id": vid,
+            "title": title or vid,
+            "subtitle": sub,
+            "artist": artist_str or "Unknown Artist",
+            "album": album,
+            "duration": int(dur or 0),
+            "thumbnail": thumb,
+        }
+
+    bid = item.get("browseId") or ""
+    if bid.startswith("MPSP"):
+        # Skip podcast shows
+        return None
+    if bid.startswith("MPREb_"):
+        sub = " · ".join([x for x in (item.get("type") or "Album", artist_str, str(item.get("year") or "")) if x])
+        return {
+            "kind": "album",
+            "id": bid,
+            "title": title or bid,
+            "subtitle": sub,
+            "artist": artist_str,
+            "thumbnail": thumb,
+        }
+    if bid.startswith("UC") or bid.startswith("MPLA"):
+        canon = bid[4:] if bid.startswith("MPLA") else bid
+        sub = str(item.get("subscribers") or "Artist")
+        return {
+            "kind": "artist",
+            "id": canon,
+            "title": title or canon,
+            "subtitle": sub,
+            "thumbnail": thumb,
+        }
+
+    pid = item.get("playlistId") or ""
+    if not pid and (bid.startswith("VL") or bid.startswith("PL") or bid.startswith("RD")):
+        pid = bid[2:] if bid.startswith("VL") else bid
+    if pid:
+        sub = item.get("description") or artist_str or (str(item.get("count") or "") + " tracks" if item.get("count") else "Playlist")
+        return {
+            "kind": "playlist",
+            "id": pid,
+            "title": title or pid,
+            "subtitle": sub,
+            "thumbnail": thumb,
+        }
+    return None
+
+
 def extract_cookie_header(raw_text):
     """Accept either Netscape cookies.txt or a raw 'Cookie: ...' / 'k=v; k2=v2' header."""
     lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
@@ -356,6 +422,74 @@ def main():
             raw = ytm.get_library_songs(limit=limit) or []
             tracks = [t for t in (normalize_track(x) for x in raw) if t]
             print(json.dumps({"tracks": tracks}, ensure_ascii=False))
+            return
+
+        if cmd == "home":
+            limit = int(sys.argv[2]) if len(sys.argv) > 2 else 6
+            ytm = load_ytm(headers_path)
+            raw = ytm.get_home(limit=limit) or []
+            sections = []
+            for sec in raw:
+                if not isinstance(sec, dict):
+                    continue
+                items = [x for x in (normalize_shelf_item(c) for c in (sec.get("contents") or [])) if x]
+                if not items:
+                    continue
+                sections.append({
+                    "title": sec.get("title") or "Recommended",
+                    "items": items,
+                })
+            print(json.dumps({"sections": sections}, ensure_ascii=False))
+            return
+
+        if cmd == "explore":
+            ytm = load_ytm(headers_path)
+            raw = ytm.get_explore() or {}
+            sections = []
+            def add_sec(title, raw_list):
+                items = [x for x in (normalize_shelf_item(c) for c in (raw_list or [])) if x]
+                if items:
+                    sections.append({"title": title, "items": items})
+            add_sec("New albums & singles", raw.get("new_releases"))
+            top_songs = raw.get("top_songs")
+            if isinstance(top_songs, dict):
+                add_sec("Top songs", top_songs.get("items"))
+            elif isinstance(top_songs, list):
+                add_sec("Top songs", top_songs)
+            trending = raw.get("trending")
+            if isinstance(trending, dict):
+                add_sec("Trending", trending.get("items"))
+            elif isinstance(trending, list):
+                add_sec("Trending", trending)
+            add_sec("New music videos", raw.get("new_videos"))
+
+            moods = []
+            for m in (raw.get("moods_and_genres") or []):
+                if isinstance(m, dict) and m.get("title") and m.get("params"):
+                    moods.append({"title": m["title"], "params": m["params"]})
+            print(json.dumps({"sections": sections, "moods": moods}, ensure_ascii=False))
+            return
+
+        if cmd == "mood":
+            params = sys.argv[2] if len(sys.argv) > 2 else ""
+            if not params:
+                raise ValueError("missing mood params")
+            ytm = load_ytm(headers_path)
+            raw = ytm.get_mood_playlists(params) or []
+            pls = []
+            for p in raw:
+                if not isinstance(p, dict):
+                    continue
+                pid = p.get("playlistId")
+                if not pid:
+                    continue
+                pls.append({
+                    "id": pid,
+                    "title": p.get("title") or pid,
+                    "count": str(p.get("description") or p.get("count") or ""),
+                    "thumbnail": pick_thumbnail(p),
+                })
+            print(json.dumps({"playlists": pls}, ensure_ascii=False))
             return
 
         raise ValueError(f"unknown command: {cmd}")

@@ -174,24 +174,75 @@
     display: none; align-items: center; justify-content: center; padding: 16px;
   }
   .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 20px; width: 100%; max-width: 380px; }
+
+  .shelf { margin-bottom: 24px; }
+  .shelf-title { font-size: 19px; font-weight: 700; margin: 0 0 12px 0; letter-spacing: -0.01em; }
+  .shelf-row {
+    display: flex; gap: 14px; overflow-x: auto; padding-bottom: 8px;
+    scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch;
+  }
+  .shelf-row::-webkit-scrollbar { height: 6px; }
+  .shelf-row::-webkit-scrollbar-thumb { background: #2a3140; border-radius: 999px; }
+  .shelf-card {
+    flex: 0 0 156px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; overflow: hidden; cursor: pointer; scroll-snap-align: start;
+    transition: transform 0.12s, background 0.12s;
+  }
+  .shelf-card:hover { background: var(--panel-hover); transform: translateY(-2px); }
+  .shelf-card .thumb-wrap { position: relative; width: 100%; aspect-ratio: 1; background: #1e222b; overflow: hidden; }
+  .shelf-card .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .shelf-card.artist-card .thumb-wrap { background: transparent; padding: 12px; }
+  .shelf-card.artist-card .thumb-wrap img { border-radius: 50%; }
+  .shelf-card.artist-card .info { text-align: center; }
+  .shelf-card .play-badge {
+    position: absolute; right: 8px; bottom: 8px; width: 34px; height: 34px; border-radius: 50%;
+    background: rgba(13, 15, 18, 0.82); color: #fff; border: 1px solid rgba(255,255,255,0.18);
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.45);
+  }
+  .shelf-card .play-badge svg { width: 16px; height: 16px; fill: currentColor; margin-left: 2px; }
+  .shelf-card .info { padding: 9px 10px 10px; }
+  .shelf-card .title {
+    font-size: 13px; font-weight: 600; line-height: 1.3;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .shelf-card .cnt {
+    font-size: 11px; color: var(--muted); margin-top: 4px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .mood-chips {
+    display: flex; gap: 8px; overflow-x: auto; padding-bottom: 10px; margin-bottom: 14px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .mood-chips::-webkit-scrollbar { height: 4px; }
+  .mood-chip {
+    flex: 0 0 auto; background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    padding: 7px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500;
+    white-space: nowrap; transition: background 0.12s;
+  }
+  .mood-chip:hover { background: var(--panel-hover); }
+  .mood-chip.active { background: #fff; color: #0d0f12; border-color: #fff; font-weight: 600; }
 </style>
 </head>
 <body>
 
 <header>
-  <div class="brand" id="brand-home" title="Library"><span class="dot"></span> HQNode</div>
+  <div class="brand" id="brand-home" title="Home"><span class="dot"></span> HQNode</div>
   <nav class="tabs">
-    <button class="tab active" data-tab="playlists" title="Library" aria-label="Library">
+    <button class="tab active" data-tab="home" title="Home" aria-label="Home">
       <svg viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
     </button>
-    <button class="tab" data-tab="liked" title="Liked Music" aria-label="Liked Music">
-      <svg viewBox="0 0 24 24"><path d="M12 20.5s-7-4.5-9-9a5.2 5.2 0 0 1 9-3.5 5.2 5.2 0 0 1 9 3.5c-2 4.5-9 9-9 9z"/></svg>
+    <button class="tab" data-tab="explore" title="Explore" aria-label="Explore">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polygon points="15.5,8.5 13.5,13.5 8.5,15.5 10.5,10.5" fill="currentColor" stroke="none"/></svg>
+    </button>
+    <button class="tab" data-tab="playlists" title="Library" aria-label="Library">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><path d="M18 14v5a2 2 0 1 1-2-2h2z"/></svg>
     </button>
     <button class="tab" data-tab="search" title="Search" aria-label="Search">
       <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4.2-4.2"/></svg>
     </button>
     <button class="tab" data-tab="queue" title="Queue" aria-label="Queue">
-      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="18" cy="18" r="2"/></svg>
+      <svg viewBox="0 0 24 24"><path d="M4 6h12M4 12h12M4 18h8"/><polygon points="16,13 21,16 16,19" fill="currentColor" stroke="none"/></svg>
       <span id="q-count" class="badge">0</span>
     </button>
     <button class="tab" data-tab="gemini" title="Gemini Live" aria-label="Gemini Live">
@@ -206,6 +257,27 @@
 <main>
   <div id="notice" class="notice"></div>
 
+  <section id="tab-home">
+    <div class="row" style="justify-content:space-between;">
+      <strong>Home</strong>
+      <button id="home-refresh" class="btn">Refresh</button>
+    </div>
+    <div id="home-shelves"></div>
+  </section>
+
+  <section id="tab-explore" style="display:none;">
+    <div class="row" style="justify-content:space-between;">
+      <strong id="explore-header">Explore</strong>
+      <div class="row" style="margin:0;">
+        <button id="explore-back" class="btn" style="display:none;">Back</button>
+        <button id="explore-refresh" class="btn">Refresh</button>
+      </div>
+    </div>
+    <div id="explore-moods" class="mood-chips"></div>
+    <div id="explore-shelves"></div>
+    <div id="explore-mood-grid" class="pl-grid" style="display:none;"></div>
+  </section>
+
   <section id="tab-search" style="display:none;">
     <div class="row">
       <input id="search-input" type="text" class="grow" placeholder="Search YouTube Music songs, or paste a playlist URL...">
@@ -218,26 +290,16 @@
     <div id="search-results" class="track-list"></div>
   </section>
 
-  <section id="tab-liked" style="display:none;">
-    <div class="row" style="justify-content:space-between;">
-      <strong>Your Liked Music (YouTube Music)</strong>
-      <div class="row" style="margin:0;">
-        <button id="liked-refresh" class="btn">Refresh</button>
-        <button id="liked-play-all" class="btn primary">Play All</button>
-      </div>
-    </div>
-    <div id="liked-results" class="track-list"></div>
-  </section>
-
-  <section id="tab-playlists">
+  <section id="tab-playlists" style="display:none;">
     <div class="subtabs">
-      <button class="subtab active" data-lib="albums">Albums</button>
+      <button class="subtab active" data-lib="liked">Liked Music</button>
+      <button class="subtab" data-lib="albums">Albums</button>
       <button class="subtab" data-lib="artists">Artists</button>
       <button class="subtab" data-lib="playlists">Playlists</button>
       <button class="subtab" data-lib="songs">Songs</button>
     </div>
     <div class="row" style="justify-content:space-between;">
-      <strong id="pl-header">Your Library Albums</strong>
+      <strong id="pl-header">Your Liked Music</strong>
       <div class="row" style="margin:0;">
         <button id="pl-back" class="btn" style="display:none;">Back</button>
         <button id="pl-play-all" class="btn primary" style="display:none;">Play All</button>
@@ -381,7 +443,7 @@ let likedTracks = [];
 let currentPlaylistTracks = [];
 let seeking = false;
 let ws = null;
-let viewState = { tab: 'playlists', lib: 'albums', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
+let viewState = { tab: 'home', lib: 'liked', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
 
 function saveViewState(patch) {
   Object.assign(viewState, patch || {});
@@ -711,32 +773,168 @@ async function fetchCachedThenFresh(url, localKey, isCurrent, onData, onEmpty, r
   }
 }
 
-// Liked Music
-let likedLoadGen = 0;
-async function loadLiked() {
-  const gen = ++likedLoadGen;
+// Shared horizontal shelves renderer (YouTube Music Home & Explore style)
+let detailReturnTab = 'playlists';
+
+function openDetailFromShelf(kind, id, title, sourceTab) {
+  detailReturnTab = sourceTab || 'playlists';
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === sourceTab));
+  ['home', 'explore', 'search', 'playlists', 'queue', 'gemini', 'settings'].forEach(t => {
+    $('tab-' + t).style.display = (t === 'playlists') ? 'block' : 'none';
+  });
+  if (kind === 'album') openAlbum(id, title);
+  else if (kind === 'artist') openArtist(id, title);
+  else if (kind === 'playlist') openPlaylist(id, title);
+}
+
+function renderShelves(container, sections, sourceTab) {
+  container.innerHTML = '';
+  if (!sections || !sections.length) {
+    container.innerHTML = '<div class="muted">Nothing here yet.</div>';
+    return;
+  }
+  sections.forEach(sec => {
+    const items = sec.items || [];
+    if (!items.length) return;
+    const shelf = document.createElement('div');
+    shelf.className = 'shelf';
+    const h = document.createElement('h3');
+    h.className = 'shelf-title';
+    h.textContent = sec.title || 'Recommended';
+    shelf.appendChild(h);
+
+    const row = document.createElement('div');
+    row.className = 'shelf-row';
+
+    // Precompute playable tracks in this shelf so clicking a track queues the shelf's songs
+    const shelfTracks = items.filter(it => it.kind === 'track').map(it => ({
+      id: it.id,
+      title: it.title,
+      artist: it.artist || it.subtitle || 'Unknown Artist',
+      album: it.album || '',
+      duration: it.duration || 0,
+      thumbnail: it.thumbnail || '',
+    }));
+
+    items.forEach(it => {
+      const card = document.createElement('div');
+      card.className = 'shelf-card' + (it.kind === 'artist' ? ' artist-card' : '');
+      const playBadge = it.kind === 'track'
+        ? '<div class="play-badge"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div>'
+        : '';
+      card.innerHTML = `<div class="thumb-wrap"><img src="${it.thumbnail || ''}" loading="lazy">${playBadge}</div><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+      card.querySelector('.title').textContent = it.title;
+      card.querySelector('.cnt').textContent = it.subtitle || (it.kind === 'artist' ? 'Artist' : '');
+      card.onclick = () => {
+        if (it.kind === 'track') {
+          const idx = Math.max(0, shelfTracks.findIndex(t => t.id === it.id));
+          api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: shelfTracks, index: idx }) })
+            .catch(e => showNotice(e.message, true));
+        } else {
+          openDetailFromShelf(it.kind, it.id, it.title, sourceTab);
+        }
+      };
+      row.appendChild(card);
+    });
+    shelf.appendChild(row);
+    container.appendChild(shelf);
+  });
+}
+
+// Home
+let homeLoadGen = 0;
+async function loadHome() {
+  const gen = ++homeLoadGen;
   await fetchCachedThenFresh(
-    '/api/library/liked?limit=150',
-    'liked',
-    () => gen === likedLoadGen,
-    data => {
-      likedTracks = data.tracks || [];
-      renderTrackList($('liked-results'), likedTracks, idx => {
-        api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: likedTracks, index: idx }) });
-      });
-    },
-    () => { $('liked-results').innerHTML = '<div class="muted">Loading Liked Music...</div>'; },
-    $('liked-refresh')
+    '/api/home?limit=6',
+    'home',
+    () => gen === homeLoadGen,
+    data => renderShelves($('home-shelves'), data.sections || [], 'home'),
+    () => { $('home-shelves').innerHTML = '<div class="muted">Loading Home...</div>'; },
+    $('home-refresh')
   );
 }
-$('liked-refresh').onclick = loadLiked;
-$('liked-play-all').onclick = () => {
-  if (!likedTracks.length) return;
-  api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: likedTracks, index: 0 }) });
+$('home-refresh').onclick = loadHome;
+
+// Explore + Moods & Genres
+let exploreLoadGen = 0;
+let currentMood = null; // { title, params }
+
+function renderExploreMoods(moods) {
+  const wrap = $('explore-moods');
+  wrap.innerHTML = '';
+  (moods || []).forEach(m => {
+    const chip = document.createElement('button');
+    chip.className = 'mood-chip' + (currentMood && currentMood.params === m.params ? ' active' : '');
+    chip.textContent = m.title;
+    chip.onclick = () => openMood(m.title, m.params);
+    wrap.appendChild(chip);
+  });
+}
+
+async function loadExplore() {
+  currentMood = null;
+  const gen = ++exploreLoadGen;
+  $('explore-header').textContent = 'Explore';
+  $('explore-back').style.display = 'none';
+  $('explore-mood-grid').style.display = 'none';
+  $('explore-shelves').style.display = 'block';
+  await fetchCachedThenFresh(
+    '/api/explore',
+    'explore',
+    () => gen === exploreLoadGen,
+    data => {
+      renderExploreMoods(data.moods || []);
+      renderShelves($('explore-shelves'), data.sections || [], 'explore');
+    },
+    () => { $('explore-shelves').innerHTML = '<div class="muted">Loading Explore...</div>'; },
+    $('explore-refresh')
+  );
+}
+
+async function openMood(title, params) {
+  currentMood = { title, params };
+  const gen = ++exploreLoadGen;
+  $('explore-header').textContent = title;
+  $('explore-back').style.display = 'inline-block';
+  $('explore-shelves').style.display = 'none';
+  $('explore-mood-grid').style.display = 'grid';
+  document.querySelectorAll('.mood-chip').forEach(c => c.classList.toggle('active', c.textContent === title));
+
+  await fetchCachedThenFresh(
+    '/api/mood?params=' + encodeURIComponent(params),
+    'mood:' + params,
+    () => gen === exploreLoadGen,
+    data => {
+      const grid = $('explore-mood-grid');
+      grid.innerHTML = '';
+      const pls = data.playlists || [];
+      if (!pls.length) {
+        grid.innerHTML = '<div class="muted">No playlists found.</div>';
+        return;
+      }
+      pls.forEach(p => {
+        const card = document.createElement('div');
+        card.className = 'pl-card';
+        card.innerHTML = `<img src="${p.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+        card.querySelector('.title').textContent = p.title;
+        card.querySelector('.cnt').textContent = p.count || 'Playlist';
+        card.onclick = () => openDetailFromShelf('playlist', p.id, p.title, 'explore');
+        grid.appendChild(card);
+      });
+    },
+    () => { $('explore-mood-grid').innerHTML = '<div class="muted">Loading ' + title + '...</div>'; },
+    $('explore-refresh')
+  );
+}
+$('explore-back').onclick = loadExplore;
+$('explore-refresh').onclick = () => {
+  if (currentMood) return openMood(currentMood.title, currentMood.params);
+  loadExplore();
 };
 
-// Library (Albums / Artists / Playlists / Songs)
-let currentLibTab = 'albums';
+// Library (Liked / Albums / Artists / Playlists / Songs)
+let currentLibTab = 'liked';
 let currentLibDetail = null; // { type: 'album'|'artist'|'playlist', id, title }
 let libLoadGen = 0;
 
@@ -783,16 +981,17 @@ function renderPlaylistsGrid(grid, playlists) {
 }
 
 function renderLibraryTabData(tab, data) {
-  if (tab === 'albums') {
-    renderAlbumGrid($('pl-grid'), data.albums || []);
-  } else if (tab === 'artists') {
-    renderArtistsGrid($('pl-grid'), data.artists || []);
-  } else if (tab === 'songs') {
+  if (tab === 'liked' || tab === 'songs') {
     currentPlaylistTracks = data.tracks || [];
+    if (tab === 'liked') likedTracks = currentPlaylistTracks;
     $('pl-play-all').style.display = currentPlaylistTracks.length ? 'inline-block' : 'none';
     renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
       api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
     });
+  } else if (tab === 'albums') {
+    renderAlbumGrid($('pl-grid'), data.albums || []);
+  } else if (tab === 'artists') {
+    renderArtistsGrid($('pl-grid'), data.artists || []);
   } else {
     renderPlaylistsGrid($('pl-grid'), data.playlists || []);
   }
@@ -801,6 +1000,7 @@ function renderLibraryTabData(tab, data) {
 async function loadLibrary(kind) {
   if (kind) currentLibTab = kind;
   currentLibDetail = null;
+  detailReturnTab = 'playlists';
   const tab = currentLibTab;
   const gen = ++libLoadGen;
   saveViewState({ tab: 'playlists', lib: tab, detailType: '', detailId: '', detailTitle: '' });
@@ -811,14 +1011,15 @@ async function loadLibrary(kind) {
   showNotice('');
 
   const meta = {
-    albums:    { header: 'Your Library Albums',               url: '/api/library/albums',    cacheKey: 'lib:albums' },
-    artists:   { header: 'Your Subscribed & Library Artists', url: '/api/library/artists',   cacheKey: 'lib:artists' },
-    songs:     { header: 'Your Library Songs',                url: '/api/library/songs',     cacheKey: 'lib:songs' },
-    playlists: { header: 'Your Library Playlists',            url: '/api/library/playlists', cacheKey: 'lib:playlists' },
-  }[tab] || { header: 'Your Library Playlists', url: '/api/library/playlists', cacheKey: 'lib:playlists' };
+    liked:     { header: 'Your Liked Music',                  url: '/api/library/liked?limit=150', cacheKey: 'liked' },
+    albums:    { header: 'Your Library Albums',               url: '/api/library/albums',          cacheKey: 'lib:albums' },
+    artists:   { header: 'Your Subscribed & Library Artists', url: '/api/library/artists',         cacheKey: 'lib:artists' },
+    songs:     { header: 'Your Library Songs',                url: '/api/library/songs',           cacheKey: 'lib:songs' },
+    playlists: { header: 'Your Library Playlists',            url: '/api/library/playlists',       cacheKey: 'lib:playlists' },
+  }[tab] || { header: 'Your Liked Music', url: '/api/library/liked?limit=150', cacheKey: 'liked' };
 
   $('pl-header').textContent = meta.header;
-  if (tab === 'songs') {
+  if (tab === 'liked' || tab === 'songs') {
     $('pl-grid').style.display = 'none';
     $('pl-tracks').style.display = 'flex';
   }
@@ -829,7 +1030,7 @@ async function loadLibrary(kind) {
     () => gen === libLoadGen,
     data => renderLibraryTabData(tab, data),
     () => {
-      if (tab === 'songs') {
+      if (tab === 'liked' || tab === 'songs') {
         $('pl-tracks').innerHTML = '<div class="muted">Loading...</div>';
       } else {
         $('pl-grid').innerHTML = '<div class="muted">Loading...</div>';
@@ -981,7 +1182,15 @@ $('pl-refresh').onclick = () => {
   }
   loadLibrary(currentLibTab);
 };
-$('pl-back').onclick = () => loadLibrary(currentLibTab);
+$('pl-back').onclick = () => {
+  if (detailReturnTab && detailReturnTab !== 'playlists') {
+    const ret = detailReturnTab;
+    detailReturnTab = 'playlists';
+    switchTab(ret, false);
+    return;
+  }
+  loadLibrary(currentLibTab);
+};
 $('pl-play-all').onclick = () => {
   if (!currentPlaylistTracks.length) return;
   api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: 0 }) });
@@ -1071,17 +1280,20 @@ $('clear-cache').onclick = async () => {
 
 // Tabs
 function switchTab(tab, fromRestore) {
+  if (tab === 'liked') { tab = 'playlists'; currentLibTab = 'liked'; }
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  ['search', 'liked', 'playlists', 'queue', 'gemini', 'settings'].forEach(t => {
+  ['home', 'explore', 'search', 'playlists', 'queue', 'gemini', 'settings'].forEach(t => {
     $('tab-' + t).style.display = (t === tab) ? 'block' : 'none';
   });
   if (!fromRestore) saveViewState({ tab });
-  if (tab === 'search' && fromRestore && viewState.q) {
+  if (tab === 'home') {
+    loadHome();
+  } else if (tab === 'explore') {
+    loadExplore();
+  } else if (tab === 'search' && fromRestore && viewState.q) {
     $('search-input').value = viewState.q;
     $('search-filter').value = viewState.filter || 'songs';
     doSearch();
-  } else if (tab === 'liked' && (!likedTracks.length || fromRestore)) {
-    loadLiked();
   } else if (tab === 'playlists') {
     if (fromRestore && viewState.lib) {
       currentLibTab = viewState.lib;
@@ -1103,7 +1315,7 @@ function switchTab(tab, fromRestore) {
 document.querySelectorAll('.tab').forEach(btn => {
   btn.onclick = () => switchTab(btn.dataset.tab, false);
 });
-$('brand-home').onclick = () => switchTab('playlists', false);
+$('brand-home').onclick = () => switchTab('home', false);
 
 // Gemini Live Web Voice Call (16kHz uplink PCM -> HQNode /ws/gemini?hd=1 -> 24kHz HD downlink PCM)
 let gemWS = null;
@@ -1286,7 +1498,7 @@ function initApp() {
     state = st;
     syncAudioWithState();
     connectWS();
-    switchTab(viewState.tab || 'playlists', true);
+    switchTab(viewState.tab || 'home', true);
   }).catch(() => {});
 }
 

@@ -54,6 +54,32 @@ type ArtistDetail struct {
 	Albums []Album `json:"albums"`
 }
 
+type ShelfItem struct {
+	Kind      string `json:"kind"` // track, album, artist, playlist
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Subtitle  string `json:"subtitle,omitempty"`
+	Artist    string `json:"artist,omitempty"`
+	Album     string `json:"album,omitempty"`
+	Duration  int    `json:"duration,omitempty"`
+	Thumbnail string `json:"thumbnail,omitempty"`
+}
+
+type ShelfSection struct {
+	Title string      `json:"title"`
+	Items []ShelfItem `json:"items"`
+}
+
+type MoodItem struct {
+	Title  string `json:"title"`
+	Params string `json:"params"`
+}
+
+type ExploreData struct {
+	Sections []ShelfSection `json:"sections"`
+	Moods    []MoodItem     `json:"moods"`
+}
+
 type Client struct {
 	HelperPath  string
 	ConfigDir   string
@@ -377,4 +403,47 @@ func (c *Client) LibrarySongs(limit int) ([]Track, error) {
 		return nil, err
 	}
 	return res.Tracks, nil
+}
+
+func (c *Client) Home(limit int) ([]ShelfSection, error) {
+	if limit <= 0 || limit > 12 {
+		limit = 6
+	}
+	out, err := c.runHelper(35*time.Second, "home", strconv.Itoa(limit))
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Sections []ShelfSection `json:"sections"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return res.Sections, nil
+}
+
+func (c *Client) Explore() (*ExploreData, error) {
+	out, err := c.runHelper(35*time.Second, "explore")
+	if err != nil {
+		return nil, err
+	}
+	var res ExploreData
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *Client) MoodPlaylists(params string) ([]Playlist, error) {
+	out, err := c.runHelper(30*time.Second, "mood", params)
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Playlists []Playlist `json:"playlists"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return res.Playlists, nil
 }

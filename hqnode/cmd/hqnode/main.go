@@ -398,8 +398,101 @@ func main() {
 		})
 	}))
 
-	// Aggregated catalog for F50 Bluetooth PBAP Contacts (Playlists + Albums + Artists)
+	mux.HandleFunc("/api/home", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		serveCached(w, r, "home", 500, func() (any, error) {
+			sections, err := ytmClient.Home(limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"sections": sections}, nil
+		})
+	}))
+
+	mux.HandleFunc("/api/explore", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		serveCached(w, r, "explore", 500, func() (any, error) {
+			return ytmClient.Explore()
+		})
+	}))
+
+	mux.HandleFunc("/api/mood", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		params := strings.TrimSpace(r.URL.Query().Get("params"))
+		if params == "" {
+			writeJSON(w, 400, map[string]string{"error": "missing mood params"})
+			return
+		}
+		serveCached(w, r, "mood:"+params, 500, func() (any, error) {
+			pls, err := ytmClient.MoodPlaylists(params)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"playlists": pls}, nil
+		})
+	}))
+
+	// Aggregated catalog for F50 Bluetooth PBAP Contacts (mode=library|home|explore)
 	mux.HandleFunc("/api/device/catalog", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
+		if mode == "home" || mode == "explore" {
+			var sections []ytm.ShelfSection
+			if mode == "home" {
+				if raw, ok := metaCache.Get("home"); ok {
+					var cached struct {
+						Sections []ytm.ShelfSection `json:"sections"`
+					}
+					if json.Unmarshal(raw, &cached) == nil && len(cached.Sections) > 0 {
+						sections = cached.Sections
+					}
+				}
+				if len(sections) == 0 {
+					if s, err := ytmClient.Home(6); err == nil {
+						sections = s
+						_, _ = metaCache.Set("home", map[string]any{"sections": s})
+					}
+				}
+			} else {
+				if raw, ok := metaCache.Get("explore"); ok {
+					var cached ytm.ExploreData
+					if json.Unmarshal(raw, &cached) == nil && len(cached.Sections) > 0 {
+						sections = cached.Sections
+					}
+				}
+				if len(sections) == 0 {
+					if ex, err := ytmClient.Explore(); err == nil && ex != nil {
+						sections = ex.Sections
+						_, _ = metaCache.Set("explore", ex)
+					}
+				}
+			}
+			var pls []ytm.Playlist
+			var albums []ytm.Album
+			var artists []ytm.Artist
+			seen := map[string]bool{}
+			for _, sec := range sections {
+				for _, it := range sec.Items {
+					key := it.Kind + ":" + it.ID
+					if it.ID == "" || seen[key] {
+						continue
+					}
+					seen[key] = true
+					switch it.Kind {
+					case "playlist":
+						pls = append(pls, ytm.Playlist{ID: it.ID, Title: it.Title})
+					case "album":
+						albums = append(albums, ytm.Album{ID: it.ID, Title: it.Title, Artist: it.Artist})
+					case "artist":
+						artists = append(artists, ytm.Artist{ID: it.ID, Name: it.Title})
+					}
+				}
+			}
+			writeJSON(w, 200, map[string]any{
+				"playlists": pls,
+				"albums":    albums,
+				"artists":   artists,
+			})
+			return
+		}
+
 		var (
 			pls     []ytm.Playlist
 			albums  []ytm.Album
@@ -426,10 +519,35 @@ func main() {
 		})
 	}))
 
-	// Open a playlist/album/artist from F50 dial, load it into the queue, play track 0, and return tracks for Calls (och.vcf)
+	extractShelfTracks := func(sections []ytm.ShelfSection, maxTracks int) []ytm.Track {
+		var out []ytm.Track
+		seen := map[string]bool{}
+		for _, sec := range sections {
+			for _, it := range sec.Items {
+				if it.Kind != "track" || it.ID == "" || seen[it.ID] {
+					continue
+				}
+				seen[it.ID] = true
+				out = append(out, ytm.Track{
+					ID:        it.ID,
+					Title:     it.Title,
+					Artist:    it.Artist,
+					Album:     it.Album,
+					Duration:  it.Duration,
+					Thumbnail: it.Thumbnail,
+				})
+				if len(out) >= maxTracks {
+					return out
+				}
+			}
+		}
+		return out
+	}
+
+	// Open a playlist/album/artist/home/explore/library from F50 dial, load it into the queue, play track 0, and return tracks for Calls (och.vcf)
 	mux.HandleFunc("/api/device/open", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Kind string `json:"kind"` // playlist, album, artist
+			Kind string `json:"kind"` // playlist, album, artist, home, explore, library
 			ID   string `json:"id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -452,6 +570,80 @@ func main() {
 			if err == nil && detail != nil {
 				title = detail.Name
 				tracks = detail.Tracks
+			}
+		case "home":
+			title = "Home"
+			var sections []ytm.ShelfSection
+			if raw, ok := metaCache.Get("home"); ok {
+				var cached struct {
+					Sections []ytm.ShelfSection `json:"sections"`
+				}
+				if json.Unmarshal(raw, &cached) == nil && len(cached.Sections) > 0 {
+					sections = cached.Sections
+					go func() {
+						if s, e := ytmClient.Home(6); e == nil && len(s) > 0 {
+							_, _ = metaCache.Set("home", map[string]any{"sections": s})
+						}
+					}()
+				}
+			}
+			if len(sections) == 0 {
+				sections, err = ytmClient.Home(6)
+				if err == nil && len(sections) > 0 {
+					_, _ = metaCache.Set("home", map[string]any{"sections": sections})
+				}
+			}
+			if err == nil {
+				tracks = extractShelfTracks(sections, 60)
+			}
+		case "explore":
+			title = "Explore"
+			var sections []ytm.ShelfSection
+			if raw, ok := metaCache.Get("explore"); ok {
+				var cached ytm.ExploreData
+				if json.Unmarshal(raw, &cached) == nil && len(cached.Sections) > 0 {
+					sections = cached.Sections
+					go func() {
+						if ex, e := ytmClient.Explore(); e == nil && ex != nil && len(ex.Sections) > 0 {
+							_, _ = metaCache.Set("explore", ex)
+						}
+					}()
+				}
+			}
+			if len(sections) == 0 {
+				var ex *ytm.ExploreData
+				ex, err = ytmClient.Explore()
+				if err == nil && ex != nil {
+					sections = ex.Sections
+					_, _ = metaCache.Set("explore", ex)
+				}
+			}
+			if err == nil {
+				tracks = extractShelfTracks(sections, 60)
+			}
+		case "library":
+			title = "Library"
+			if raw, ok := metaCache.Get("liked"); ok {
+				var cached struct {
+					Tracks []ytm.Track `json:"tracks"`
+				}
+				if json.Unmarshal(raw, &cached) == nil && len(cached.Tracks) > 0 {
+					tracks = cached.Tracks
+					if len(tracks) > 60 {
+						tracks = tracks[:60]
+					}
+					go func() {
+						if t, e := ytmClient.LikedSongs(150); e == nil && len(t) > 0 {
+							_, _ = metaCache.Set("liked", map[string]any{"title": "Liked Music", "tracks": t})
+						}
+					}()
+				}
+			}
+			if len(tracks) == 0 {
+				tracks, err = ytmClient.LikedSongs(60)
+				if err == nil && len(tracks) > 0 {
+					_, _ = metaCache.Set("liked", map[string]any{"title": "Liked Music", "tracks": tracks})
+				}
 			}
 		default:
 			writeJSON(w, 400, map[string]string{"error": "invalid kind"})
