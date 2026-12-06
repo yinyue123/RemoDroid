@@ -208,6 +208,25 @@
     font-size: 13px; font-weight: 600; line-height: 1.3;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
+  .yt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px; }
+  .yt-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden; cursor: pointer; transition: transform 0.12s, background 0.12s;
+  }
+  .yt-card:hover { background: var(--panel-hover); transform: translateY(-2px); }
+  .yt-card .thumb-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #1e222b; overflow: hidden; }
+  .yt-card .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .yt-card .dur-badge {
+    position: absolute; right: 6px; bottom: 6px; padding: 2px 6px; border-radius: 4px;
+    background: rgba(0, 0, 0, 0.82); color: #fff; font-size: 11px; font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .yt-card .info { padding: 10px 12px 12px; }
+  .yt-card .title {
+    font-size: 13.5px; font-weight: 600; line-height: 1.35;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .yt-card .cnt { font-size: 12px; color: var(--muted); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .shelf-card .cnt {
     font-size: 11px; color: var(--muted); margin-top: 4px;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -264,6 +283,9 @@
     </button>
     <button class="tab" data-tab="playlists" title="Library" aria-label="Library">
       <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><path d="M18 14v5a2 2 0 1 1-2-2h2z"/></svg>
+    </button>
+    <button class="tab" data-tab="youtube" title="YouTube" aria-label="YouTube">
+      <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="4"/><polygon points="10,9 16,12 10,15" fill="currentColor" stroke="none"/></svg>
     </button>
     <button class="tab" data-tab="search" title="Search" aria-label="Search">
       <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4.2-4.2"/></svg>
@@ -324,7 +346,6 @@
   <section id="tab-playlists" style="display:none;">
     <div class="subtabs">
       <button class="subtab" data-lib="playlists">Playlists</button>
-      <button class="subtab" data-lib="youtube">YouTube</button>
       <button class="subtab" data-lib="songs">Songs</button>
       <button class="subtab" data-lib="albums">Albums</button>
       <button class="subtab" data-lib="artists">Artists</button>
@@ -343,6 +364,24 @@
       <strong style="display:block;margin-bottom:10px;">Albums</strong>
       <div id="artist-albums-grid" class="pl-grid"></div>
     </div>
+  </section>
+
+  <section id="tab-youtube" style="display:none;">
+    <div class="subtabs">
+      <button class="subtab yt-subtab active" data-yt="home">Home</button>
+      <button class="subtab yt-subtab" data-yt="playlists">Playlists</button>
+    </div>
+    <div class="row" style="justify-content:space-between;">
+      <strong id="yt-header">YouTube Home</strong>
+      <div class="row" style="margin:0;">
+        <button id="yt-back" class="btn" style="display:none;">Back</button>
+        <button id="yt-play-all" class="btn primary" style="display:none;">Play All</button>
+        <button id="yt-refresh" class="btn">Refresh</button>
+      </div>
+    </div>
+    <div id="yt-home-grid" class="yt-grid"></div>
+    <div id="yt-pl-grid" class="pl-grid" style="display:none;"></div>
+    <div id="yt-tracks" class="track-list" style="display:none;"></div>
   </section>
 
   <section id="tab-queue" style="display:none;">
@@ -474,7 +513,7 @@ let likedTracks = [];
 let currentPlaylistTracks = [];
 let seeking = false;
 let ws = null;
-let viewState = { tab: 'home', lib: 'all', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
+let viewState = { tab: 'home', lib: 'all', yt: 'home', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
 
 function saveViewState(patch) {
   Object.assign(viewState, patch || {});
@@ -810,7 +849,7 @@ let detailReturnTab = 'playlists';
 function openDetailFromShelf(kind, id, title, sourceTab) {
   detailReturnTab = sourceTab || 'playlists';
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === sourceTab));
-  ['home', 'explore', 'search', 'playlists', 'queue', 'gemini', 'settings'].forEach(t => {
+  ['home', 'explore', 'search', 'playlists', 'youtube', 'queue', 'gemini', 'settings'].forEach(t => {
     $('tab-' + t).style.display = (t === 'playlists') ? 'block' : 'none';
   });
   if (kind === 'album') openAlbum(id, title);
@@ -1069,7 +1108,7 @@ async function loadLibrary(kind) {
   const tab = currentLibTab || 'all';
   const gen = ++libLoadGen;
   saveViewState({ tab: 'playlists', lib: tab, detailType: '', detailId: '', detailTitle: '' });
-  document.querySelectorAll('.subtab').forEach(b => {
+  document.querySelectorAll('.subtab[data-lib]').forEach(b => {
     b.classList.toggle('active', b.dataset.lib === tab);
   });
   resetLibraryContainers();
@@ -1260,13 +1299,148 @@ async function openYouTubePlaylist(id, title) {
   );
 }
 
-document.querySelectorAll('.subtab').forEach(btn => {
+document.querySelectorAll('.subtab[data-lib]').forEach(btn => {
   btn.onclick = () => {
     // Clicking the already-active filter pill toggles back to unified 'all' Library view (just like YouTube Music)
     const next = (currentLibTab === btn.dataset.lib && !currentLibDetail) ? 'all' : btn.dataset.lib;
     loadLibrary(next);
   };
 });
+
+// Dedicated YouTube tab (Home browse feed + Playlists)
+let currentYTTab = 'home';
+let currentYTDetail = null; // { id, title }
+let currentYTTracks = [];
+let ytLoadGen = 0;
+
+function renderYouTubeHomeGrid(tracks) {
+  const grid = $('yt-home-grid');
+  grid.innerHTML = '';
+  currentYTTracks = tracks || [];
+  $('yt-play-all').style.display = currentYTTracks.length ? 'inline-block' : 'none';
+  if (!currentYTTracks.length) {
+    grid.innerHTML = '<div class="muted">No YouTube recommendations found.</div>';
+    return;
+  }
+  currentYTTracks.forEach((t, idx) => {
+    const card = document.createElement('div');
+    card.className = 'yt-card';
+    const durBadge = t.duration > 0 ? `<span class="dur-badge">${fmtTime(t.duration)}</span>` : '';
+    card.innerHTML = `<div class="thumb-wrap"><img src="${t.thumbnail || ''}" loading="lazy">${durBadge}</div><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+    card.querySelector('.title').textContent = t.title;
+    card.querySelector('.cnt').textContent = t.artist || 'YouTube';
+    card.onclick = () => {
+      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentYTTracks, index: idx }) })
+        .catch(e => showNotice(e.message, true));
+    };
+    grid.appendChild(card);
+  });
+}
+
+function renderYouTubePlaylistsTabGrid(playlists) {
+  const grid = $('yt-pl-grid');
+  grid.innerHTML = '';
+  if (!playlists || !playlists.length) {
+    grid.innerHTML = '<div class="muted">No YouTube playlists found.</div>';
+    return;
+  }
+  playlists.forEach(p => {
+    const card = document.createElement('div');
+    card.className = 'pl-card';
+    card.innerHTML = `<img src="${p.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+    card.querySelector('.title').textContent = p.title;
+    card.querySelector('.cnt').textContent = p.count || 'YouTube Playlist';
+    card.onclick = () => openYouTubeTabPlaylist(p.id, p.title);
+    grid.appendChild(card);
+  });
+}
+
+async function loadYouTube(sub) {
+  if (sub) currentYTTab = sub;
+  currentYTDetail = null;
+  const tab = currentYTTab || 'home';
+  const gen = ++ytLoadGen;
+  saveViewState({ tab: 'youtube', yt: tab, detailType: '', detailId: '', detailTitle: '' });
+  document.querySelectorAll('.yt-subtab').forEach(b => b.classList.toggle('active', b.dataset.yt === tab));
+  $('yt-back').style.display = 'none';
+  $('yt-tracks').style.display = 'none';
+  showNotice('');
+
+  if (tab === 'playlists') {
+    $('yt-header').textContent = 'YouTube Playlists';
+    $('yt-play-all').style.display = 'none';
+    $('yt-home-grid').style.display = 'none';
+    $('yt-pl-grid').style.display = 'grid';
+    await fetchCachedThenFresh(
+      '/api/youtube/playlists',
+      'yt:playlists',
+      () => gen === ytLoadGen,
+      data => renderYouTubePlaylistsTabGrid(data.playlists || []),
+      () => { $('yt-pl-grid').innerHTML = '<div class="muted">Loading YouTube Playlists...</div>'; },
+      $('yt-refresh')
+    );
+  } else {
+    $('yt-header').textContent = 'YouTube Home';
+    $('yt-pl-grid').style.display = 'none';
+    $('yt-home-grid').style.display = 'grid';
+    await fetchCachedThenFresh(
+      '/api/youtube/home?limit=40',
+      'yt:home',
+      () => gen === ytLoadGen,
+      data => renderYouTubeHomeGrid(data.tracks || []),
+      () => { $('yt-home-grid').innerHTML = '<div class="muted">Loading YouTube Home...</div>'; },
+      $('yt-refresh')
+    );
+  }
+}
+
+async function openYouTubeTabPlaylist(id, title) {
+  const gen = ++ytLoadGen;
+  currentYTDetail = { id, title };
+  saveViewState({ tab: 'youtube', yt: 'playlists', detailType: 'yt_playlist', detailId: id, detailTitle: title });
+  document.querySelectorAll('.yt-subtab').forEach(b => b.classList.toggle('active', b.dataset.yt === 'playlists'));
+  showNotice('');
+  await fetchCachedThenFresh(
+    '/api/youtube/playlist?id=' + encodeURIComponent(id),
+    'yt_playlist:' + id,
+    () => gen === ytLoadGen,
+    data => {
+      currentYTTracks = data.tracks || [];
+      $('yt-header').textContent = data.title || title;
+      $('yt-home-grid').style.display = 'none';
+      $('yt-pl-grid').style.display = 'none';
+      $('yt-tracks').style.display = 'flex';
+      $('yt-back').style.display = 'inline-block';
+      $('yt-play-all').style.display = currentYTTracks.length ? 'inline-block' : 'none';
+      renderTrackList($('yt-tracks'), currentYTTracks, idx => {
+        api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentYTTracks, index: idx }) });
+      });
+    },
+    () => {
+      $('yt-header').textContent = title || 'YouTube Playlist';
+      $('yt-home-grid').style.display = 'none';
+      $('yt-pl-grid').style.display = 'none';
+      $('yt-tracks').style.display = 'flex';
+      $('yt-back').style.display = 'inline-block';
+      $('yt-play-all').style.display = 'none';
+      $('yt-tracks').innerHTML = '<div class="muted">Loading YouTube playlist...</div>';
+    },
+    $('yt-refresh')
+  );
+}
+
+document.querySelectorAll('.yt-subtab').forEach(btn => {
+  btn.onclick = () => loadYouTube(btn.dataset.yt);
+});
+$('yt-back').onclick = () => loadYouTube('playlists');
+$('yt-refresh').onclick = () => {
+  if (currentYTDetail) return openYouTubeTabPlaylist(currentYTDetail.id, currentYTDetail.title);
+  loadYouTube(currentYTTab);
+};
+$('yt-play-all').onclick = () => {
+  if (!currentYTTracks.length) return;
+  api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentYTTracks, index: 0 }) });
+};
 function loadPlaylists() { loadLibrary(currentLibTab); }
 $('pl-refresh').onclick = () => {
   if (currentLibDetail) {
@@ -1377,7 +1551,7 @@ $('clear-cache').onclick = async () => {
 function switchTab(tab, fromRestore) {
   if (tab === 'liked') { tab = 'playlists'; currentLibTab = 'liked'; }
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  ['home', 'explore', 'search', 'playlists', 'queue', 'gemini', 'settings'].forEach(t => {
+  ['home', 'explore', 'search', 'playlists', 'youtube', 'queue', 'gemini', 'settings'].forEach(t => {
     $('tab-' + t).style.display = (t === tab) ? 'block' : 'none';
   });
   if (!fromRestore) saveViewState({ tab });
@@ -1385,14 +1559,21 @@ function switchTab(tab, fromRestore) {
     loadHome();
   } else if (tab === 'explore') {
     loadExplore();
+  } else if (tab === 'youtube') {
+    if (fromRestore && viewState.yt) currentYTTab = viewState.yt;
+    if (fromRestore && viewState.detailType === 'yt_playlist' && viewState.detailId) {
+      openYouTubeTabPlaylist(viewState.detailId, viewState.detailTitle || '');
+    } else {
+      loadYouTube(currentYTTab);
+    }
   } else if (tab === 'search' && fromRestore && viewState.q) {
     $('search-input').value = viewState.q;
     $('search-filter').value = viewState.filter || 'songs';
     doSearch();
   } else if (tab === 'playlists') {
     if (fromRestore && viewState.lib) {
-      currentLibTab = viewState.lib;
-      document.querySelectorAll('.subtab').forEach(b => b.classList.toggle('active', b.dataset.lib === currentLibTab));
+      currentLibTab = viewState.lib === 'youtube' ? 'all' : viewState.lib;
+      document.querySelectorAll('.subtab[data-lib]').forEach(b => b.classList.toggle('active', b.dataset.lib === currentLibTab));
     }
     if (fromRestore && viewState.detailType && viewState.detailId) {
       if (viewState.detailType === 'album') openAlbum(viewState.detailId, viewState.detailTitle || '');

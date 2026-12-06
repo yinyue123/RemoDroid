@@ -471,6 +471,122 @@ def _extract_continuation_token(data):
     return None
 
 
+def _extract_yt_home_videos(data, limit=40):
+    tracks = []
+    seen = set()
+
+    def add_vid(vid, title, artist, dur, thumb):
+        if not vid or vid in seen or len(vid) < 6 or len(vid) > 20:
+            return
+        seen.add(vid)
+        tracks.append({
+            "id": vid,
+            "title": title or vid,
+            "artist": artist or "YouTube",
+            "album": "",
+            "duration": int(dur or 0),
+            "thumbnail": thumb or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        })
+
+    def walk(node):
+        if len(tracks) >= limit:
+            return
+        if isinstance(node, list):
+            for x in node:
+                walk(x)
+            return
+        if not isinstance(node, dict):
+            return
+
+        # Skip shorts shelves
+        if "reelShelfRenderer" in node or "richShelfRenderer" in node:
+            shelf = node.get("richShelfRenderer")
+            if isinstance(shelf, dict):
+                st = _yt_text(shelf.get("title")).lower()
+                if "short" in st:
+                    return
+
+        if "videoRenderer" in node and isinstance(node["videoRenderer"], dict):
+            vr = node["videoRenderer"]
+            vid = vr.get("videoId") or ""
+            title = _yt_text(vr.get("title"))
+            artist = _yt_text(vr.get("ownerText")) or _yt_text(vr.get("shortBylineText")) or _yt_text(vr.get("longBylineText"))
+            dur = parse_duration(_yt_text(vr.get("lengthText")))
+            thumb = _yt_thumb(vr)
+            add_vid(vid, title, artist, dur, thumb)
+            return
+
+        if "lockupViewModel" in node and isinstance(node["lockupViewModel"], dict):
+            vm = node["lockupViewModel"]
+            ctype = vm.get("contentType") or ""
+            if ctype == "LOCKUP_CONTENT_TYPE_PLAYLIST":
+                return
+            vid = ""
+            if ctype == "LOCKUP_CONTENT_TYPE_VIDEO" and vm.get("contentId"):
+                vid = vm["contentId"]
+            else:
+                we = _find_first_key(vm, "watchEndpoint")
+                if isinstance(we, dict) and we.get("videoId") and not we.get("playlistId"):
+                    vid = we["videoId"]
+            if vid:
+                meta = (vm.get("metadata") or {}).get("lockupMetadataViewModel") or {}
+                title = _yt_text(meta.get("title"))
+                artist = ""
+                rows = (((meta.get("metadata") or {}).get("contentMetadataViewModel") or {}).get("metadataRows") or [])
+                if isinstance(rows, list) and rows:
+                    parts = (rows[0] or {}).get("metadataParts") or []
+                    if isinstance(parts, list) and parts:
+                        artist = _yt_text((parts[0] or {}).get("text"))
+                badge = _find_first_key(vm.get("contentImage") or {}, "thumbnailBadgeViewModel")
+                dur = parse_duration(_yt_text(badge.get("text"))) if isinstance(badge, dict) else 0
+                thumb = _yt_thumb(vm)
+                add_vid(vid, title, artist, dur, thumb)
+            return
+
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                walk(v)
+
+    walk(data)
+    return tracks
+
+
+def fetch_youtube_home(headers_path, limit=40):
+    data = {}
+    try:
+        data = _yt_innertube_browse(headers_path, browse_id="FEwhat_to_watch")
+    except Exception:
+        data = {}
+
+    tracks = _extract_yt_home_videos(data, limit=limit) if data else []
+    seen = {t["id"] for t in tracks}
+    cur_data = data
+    for _ in range(2):
+        if len(tracks) >= limit or not cur_data:
+            break
+        tok = _extract_continuation_token(cur_data)
+        if not tok:
+            break
+        try:
+            cur_data = _yt_innertube_browse(headers_path, continuation=tok)
+            more = _extract_yt_home_videos(cur_data, limit=limit - len(tracks))
+            if not more:
+                break
+            for t in more:
+                if t["id"] not in seen:
+                    seen.add(t["id"])
+                    tracks.append(t)
+        except Exception:
+            break
+
+    if not tracks:
+        html_data = _yt_fetch_initial_data(headers_path, "https://www.youtube.com/")
+        if html_data:
+            tracks = _extract_yt_home_videos(html_data, limit=limit)
+
+    return tracks[:limit]
+
+
 def fetch_youtube_playlists(headers_path, limit=50):
     data = {}
     try:
@@ -735,6 +851,12 @@ def main():
                     "thumbnail": pick_thumbnail(p),
                 })
             print(json.dumps({"playlists": pls}, ensure_ascii=False))
+            return
+
+        if cmd == "yt_home":
+            limit = int(sys.argv[2]) if len(sys.argv) > 2 else 40
+            tracks = fetch_youtube_home(headers_path, limit=limit)
+            print(json.dumps({"tracks": tracks}, ensure_ascii=False))
             return
 
         if cmd == "yt_playlists":

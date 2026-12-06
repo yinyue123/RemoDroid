@@ -451,6 +451,23 @@ func (c *Client) MoodPlaylists(params string) ([]Playlist, error) {
 	return res.Playlists, nil
 }
 
+func (c *Client) YouTubeHome(limit int) ([]Track, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 40
+	}
+	out, err := c.runHelper(35*time.Second, "yt_home", strconv.Itoa(limit))
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Tracks []Track `json:"tracks"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return res.Tracks, nil
+}
+
 func (c *Client) YouTubePlaylists(limit int) ([]Playlist, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 50

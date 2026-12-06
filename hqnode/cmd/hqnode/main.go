@@ -500,6 +500,17 @@ func main() {
 		})
 	}))
 
+	mux.HandleFunc("/api/youtube/home", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		serveCached(w, r, "yt_home", 400, func() (any, error) {
+			tracks, err := ytmClient.YouTubeHome(limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"tracks": tracks}, nil
+		})
+	}))
+
 	mux.HandleFunc("/api/youtube/playlists", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		serveCached(w, r, "yt_playlists", 400, func() (any, error) {
