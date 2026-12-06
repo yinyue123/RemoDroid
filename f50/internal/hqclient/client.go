@@ -820,9 +820,9 @@ func buildStableCatalog(
 		rawAr[i] = struct{ id, title string }{id: ar.ID, title: ar.Name}
 	}
 
-	addItems("playlist", "[Playlist] ", rawPl)
-	addItems("album", "[Album] ", rawAl)
-	addItems("artist", "[Artist] ", rawAr)
+	addItems("playlist", "Playlist: ", rawPl)
+	addItems("album", "Album: ", rawAl)
+	addItems("artist", "Artist: ", rawAr)
 
 	// Assign numbers in canonical (kind, canonID) order so even hash-collision probing is order-independent.
 	order := make([]int, len(items))
