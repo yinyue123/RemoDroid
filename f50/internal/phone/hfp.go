@@ -48,12 +48,12 @@ type Contact struct {
 
 // DefaultContacts are exposed to the car head unit via PBAP.
 var DefaultContacts = []Contact{
-	{Handle: "1.vcf", Name: "AA1 Home", Number: "1011"},
-	{Handle: "2.vcf", Name: "AA2 Explore", Number: "1012"},
-	{Handle: "3.vcf", Name: "AA3 Library", Number: "1013"},
-	{Handle: "4.vcf", Name: "AA4 Gemini Live", Number: "1003"},
-	{Handle: "5.vcf", Name: "AA5 Cellular Network", Number: "1001"},
-	{Handle: "6.vcf", Name: "AA6 Phone Hotspot", Number: "1002"},
+	{Handle: "1.vcf", Name: "A Home", Number: "1011"},
+	{Handle: "2.vcf", Name: "B Explore", Number: "1012"},
+	{Handle: "3.vcf", Name: "C Library", Number: "1013"},
+	{Handle: "4.vcf", Name: "D Gemini", Number: "1003"},
+	{Handle: "5.vcf", Name: "E Cellular", Number: "1001"},
+	{Handle: "6.vcf", Name: "F Hotspot", Number: "1002"},
 }
 
 // HFPStatus summarizes the virtual phone (HFP AG) state.
