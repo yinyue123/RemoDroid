@@ -77,8 +77,9 @@ type Client struct {
 	basePos    int
 	playGen    uint64
 	lastErr    string
-	catalog    map[string]catalogEntry
-	callCount  int
+	catalog     map[string]catalogEntry
+	callCount   int
+	autoPlayRun bool
 
 	reconnectCh chan struct{}
 }
@@ -578,6 +579,56 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 	}()
 }
 
+// OnBluetoothConnected auto-plays YouTube Music Home recommendations when the car A2DP link connects,
+// unless something is already playing.
+func (c *Client) OnBluetoothConnected(mac string) {
+	c.mu.Lock()
+	if c.autoPlayRun {
+		c.mu.Unlock()
+		return
+	}
+	c.autoPlayRun = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.autoPlayRun = false
+		c.mu.Unlock()
+	}()
+
+	// Wait briefly for car A2DP sink to settle, and wait up to 25s for HQNode WebSocket if booting.
+	time.Sleep(1500 * time.Millisecond)
+	deadline := time.Now().Add(25 * time.Second)
+	for time.Now().Before(deadline) {
+		if !c.ep.Status().Connected {
+			return
+		}
+		c.mu.Lock()
+		wsReady := c.connected && c.cfg.ServerURL != ""
+		playing := c.playStatus == "playing"
+		c.mu.Unlock()
+		if playing || c.ep.Status().Streaming {
+			log.Printf("hqclient: bluetooth connected (%s), already playing — skipping auto-play Home", mac)
+			return
+		}
+		if wsReady {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	c.mu.Lock()
+	cfg := c.cfg
+	wsReady := c.connected && cfg.ServerURL != ""
+	playing := c.playStatus == "playing"
+	c.mu.Unlock()
+	if !wsReady || !c.ep.Status().Connected || playing || c.ep.Status().Streaming {
+		return
+	}
+
+	log.Printf("hqclient: bluetooth connected (%s) while idle — auto-playing Home recommendations", mac)
+	c.openCatalogEntry(cfg, catalogEntry{Kind: "home", ID: "", Title: "Home"}, false)
+}
+
 // OnBluetoothDisconnected stops active playback when car Bluetooth drops.
 func (c *Client) OnBluetoothDisconnected() {
 	c.PausePlayback()
@@ -892,54 +943,7 @@ func (c *Client) HandleDial(number string) bool {
 
 	// 1011-1013 / 2xxxxxx-4xxxxxx: Open home/explore/library/playlist/album/artist -> start playing & populate Calls (och.vcf)
 	if isCatalog {
-		prevSeq := c.ep.PlaybackSeq()
-		log.Printf("hqclient: dial %s -> opening %s %q (%s)", number, entry.Kind, entry.Title, entry.ID)
-		c.postJSON(cfg, "/api/player/target", map[string]any{"target": cfg.DeviceID}, nil)
-
-		var openResp struct {
-			Title  string `json:"title"`
-			Tracks []struct {
-				ID     string `json:"id"`
-				Title  string `json:"title"`
-				Artist string `json:"artist"`
-			} `json:"tracks"`
-		}
-		if err := c.postJSON(cfg, "/api/device/open", map[string]any{
-			"kind": entry.Kind,
-			"id":   entry.ID,
-		}, &openResp); err != nil {
-			log.Printf("hqclient: open %s failed: %v", entry.ID, err)
-			return true
-		}
-
-		var callItems []phone.Contact
-		for i, t := range openResp.Tracks {
-			if i >= 99 {
-				break
-			}
-			label := fmt.Sprintf("%02d %s", i+1, t.Title)
-			if t.Artist != "" {
-				label += " - " + t.Artist
-			}
-			callItems = append(callItems, phone.Contact{
-				Name:   label,
-				Number: fmt.Sprintf("%d", 5001+i),
-			})
-		}
-		c.mu.Lock()
-		c.callCount = len(callItems)
-		c.mu.Unlock()
-		c.saveCachedCalls(callItems)
-		if c.pbap != nil {
-			c.pbap.SetRecentCalls(callItems)
-		}
-		if c.onNotify != nil {
-			c.onNotify(fmt.Sprintf("Loaded %q (%d tracks) into Car Calls", entry.Title, len(callItems)))
-		}
-		// Keep the virtual call active while buffering; hang up as soon as audio begins playing.
-		if len(callItems) > 0 {
-			c.ep.WaitNextPlaybackStart(prevSeq, 15*time.Second)
-		}
+		c.openCatalogEntry(cfg, entry, true)
 		return true
 	}
 
@@ -959,6 +963,56 @@ func (c *Client) HandleDial(number string) bool {
 	}
 
 	return false
+}
+
+func (c *Client) openCatalogEntry(cfg Config, entry catalogEntry, waitStart bool) {
+	prevSeq := c.ep.PlaybackSeq()
+	log.Printf("hqclient: opening %s %q (%s)", entry.Kind, entry.Title, entry.ID)
+	c.postJSON(cfg, "/api/player/target", map[string]any{"target": cfg.DeviceID}, nil)
+
+	var openResp struct {
+		Title  string `json:"title"`
+		Tracks []struct {
+			ID     string `json:"id"`
+			Title  string `json:"title"`
+			Artist string `json:"artist"`
+		} `json:"tracks"`
+	}
+	if err := c.postJSON(cfg, "/api/device/open", map[string]any{
+		"kind": entry.Kind,
+		"id":   entry.ID,
+	}, &openResp); err != nil {
+		log.Printf("hqclient: open %s (%s) failed: %v", entry.Kind, entry.ID, err)
+		return
+	}
+
+	var callItems []phone.Contact
+	for i, t := range openResp.Tracks {
+		if i >= 99 {
+			break
+		}
+		label := fmt.Sprintf("%02d %s", i+1, t.Title)
+		if t.Artist != "" {
+			label += " - " + t.Artist
+		}
+		callItems = append(callItems, phone.Contact{
+			Name:   label,
+			Number: fmt.Sprintf("%d", 5001+i),
+		})
+	}
+	c.mu.Lock()
+	c.callCount = len(callItems)
+	c.mu.Unlock()
+	c.saveCachedCalls(callItems)
+	if c.pbap != nil {
+		c.pbap.SetRecentCalls(callItems)
+	}
+	if c.onNotify != nil {
+		c.onNotify(fmt.Sprintf("Loaded %q (%d tracks) into Car Calls", entry.Title, len(callItems)))
+	}
+	if waitStart && len(callItems) > 0 {
+		c.ep.WaitNextPlaybackStart(prevSeq, 15*time.Second)
+	}
 }
 
 func (c *Client) postJSON(cfg Config, path string, body any, out any) error {

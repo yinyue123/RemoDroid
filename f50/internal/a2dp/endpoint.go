@@ -61,6 +61,14 @@ type Endpoint struct {
 	maxBitpool    int
 	volume        int
 	streamer      *Streamer
+	onConnected   func(mac string)
+}
+
+// SetOnConnected registers a callback invoked asynchronously whenever an A2DP sink connects.
+func (ep *Endpoint) SetOnConnected(fn func(mac string)) {
+	ep.mu.Lock()
+	ep.onConnected = fn
+	ep.mu.Unlock()
 }
 
 // NewEndpoint connects to the system D-Bus and registers the BlueZ A2DP Source endpoint.
@@ -274,9 +282,13 @@ func (ep *Endpoint) SetConfiguration(transport dbus.ObjectPath, properties map[s
 	ep.deviceMAC = devMAC
 	ep.sampleRate = sampleRate
 	ep.maxBitpool = maxBitpool
+	onConn := ep.onConnected
 	ep.mu.Unlock()
 
 	log.Printf("a2dp: SetConfiguration transport=%s device=%s rate=%d maxBitpool=%d", transport, devMAC, sampleRate, maxBitpool)
+	if onConn != nil {
+		go onConn(devMAC)
+	}
 	return nil
 }
 

@@ -58,6 +58,9 @@ func main() {
 	pbapSrv := phone.NewPBAPServer()
 	// Load cached contacts/calls into PBAP before Bluetooth powers on or auto-connects.
 	hqCli := hqclient.NewClient(ep, pbapSrv, netMgr.Mode, setNotice)
+	ep.SetOnConnected(func(mac string) {
+		hqCli.OnBluetoothConnected(mac)
+	})
 
 	var hfpSrv *phone.HFPServer
 	hfpSrv = phone.NewHFPServer(
