@@ -9,6 +9,9 @@ services:
       - HQNODE_ADDR=:8090
       - HQNODE_TOKEN=change-me-to-a-secret
       - HQNODE_CACHE_MB=2048
+      - HQNODE_DNS=1.1.1.1:53,8.8.8.8:53
+      - HQNODE_IFACE=
+      - HQNODE_DNS_IFACE=
       - TZ=Asia/Shanghai
     volumes:
       - ./data:/data

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -578,6 +580,11 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 
 // OnBluetoothDisconnected stops active playback when car Bluetooth drops.
 func (c *Client) OnBluetoothDisconnected() {
+	c.PausePlayback()
+}
+
+// PausePlayback pauses any active A2DP stream (e.g. when starting a Gemini voice call).
+func (c *Client) PausePlayback() {
 	c.mu.Lock()
 	wasPlaying := c.playStatus == "playing"
 	if wasPlaying {
@@ -592,22 +599,60 @@ func (c *Client) OnBluetoothDisconnected() {
 	}
 }
 
+// GeminiWSInfo builds the HQNode /ws/gemini WebSocket URL and auth token.
+func (c *Client) GeminiWSInfo() (string, string, error) {
+	c.mu.Lock()
+	cfg := c.cfg
+	c.mu.Unlock()
+	if cfg.ServerURL == "" {
+		return "", "", fmt.Errorf("HQNode server URL not configured")
+	}
+	u, err := url.Parse(cfg.ServerURL)
+	if err != nil {
+		return "", "", err
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/ws/gemini"
+	q := u.Query()
+	if cfg.Token != "" {
+		q.Set("token", cfg.Token)
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), cfg.Token, nil
+}
+
 // SyncCatalog pulls YouTube Music Playlists, Albums, and Artists from HQNode
 // and populates them into F50's Bluetooth PBAP Contacts (pb.vcf).
 func (c *Client) SyncCatalog() {
 	if c.pbap == nil {
 		return
 	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		if c.syncCatalogOnce() {
+			return
+		}
+		if attempt < 3 {
+			time.Sleep(5 * time.Second)
+		}
+	}
+}
+
+func (c *Client) syncCatalogOnce() bool {
 	c.mu.Lock()
 	cfg := c.cfg
 	c.mu.Unlock()
 	if cfg.ServerURL == "" {
-		return
+		return true
 	}
 
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(cfg.ServerURL, "/")+"/api/device/catalog", nil)
 	if err != nil {
-		return
+		return false
 	}
 	if cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.Token)
@@ -616,69 +661,29 @@ func (c *Client) SyncCatalog() {
 	resp, err := hc.Do(req)
 	if err != nil {
 		log.Printf("hqclient: SyncCatalog request failed: %v", err)
-		return
+		return false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		log.Printf("hqclient: SyncCatalog HTTP %d", resp.StatusCode)
-		return
+		return false
 	}
 
 	var data struct {
-		Playlists []struct {
-			ID    string `json:"id"`
-			Title string `json:"title"`
-		} `json:"playlists"`
-		Albums []struct {
-			ID     string `json:"id"`
-			Title  string `json:"title"`
-			Artist string `json:"artist"`
-		} `json:"albums"`
-		Artists []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"artists"`
+		Playlists []catalogPlaylistItem `json:"playlists"`
+		Albums    []catalogAlbumItem    `json:"albums"`
+		Artists   []catalogArtistItem   `json:"artists"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 		log.Printf("hqclient: SyncCatalog decode error: %v", err)
-		return
+		return false
 	}
 
-	newMap := map[string]catalogEntry{}
-	var contacts []phone.Contact
+	newMap, contacts := buildStableCatalog(data.Playlists, data.Albums, data.Artists, c.snapshotCatalog())
 
-	for i, p := range data.Playlists {
-		if i >= 99 {
-			break
-		}
-		num := fmt.Sprintf("%d", 2001+i)
-		newMap[num] = catalogEntry{Kind: "playlist", ID: p.ID, Title: p.Title}
-		contacts = append(contacts, phone.Contact{
-			Name:   "[Playlist] " + p.Title,
-			Number: num,
-		})
-	}
-	for i, a := range data.Albums {
-		if i >= 99 {
-			break
-		}
-		num := fmt.Sprintf("%d", 3001+i)
-		newMap[num] = catalogEntry{Kind: "album", ID: a.ID, Title: a.Title}
-		contacts = append(contacts, phone.Contact{
-			Name:   "[Album] " + a.Title,
-			Number: num,
-		})
-	}
-	for i, ar := range data.Artists {
-		if i >= 99 {
-			break
-		}
-		num := fmt.Sprintf("%d", 4001+i)
-		newMap[num] = catalogEntry{Kind: "artist", ID: ar.ID, Title: ar.Name}
-		contacts = append(contacts, phone.Contact{
-			Name:   "[Artist] " + ar.Name,
-			Number: num,
-		})
+	if len(contacts) == 0 {
+		log.Printf("hqclient: SyncCatalog returned 0 items; keeping existing PBAP contacts")
+		return false
 	}
 
 	c.mu.Lock()
@@ -686,8 +691,169 @@ func (c *Client) SyncCatalog() {
 	c.mu.Unlock()
 	c.saveCachedCatalog(newMap, contacts)
 	c.pbap.SetContacts(contacts)
-	log.Printf("hqclient: synced catalog to PBAP Contacts (playlists=%d albums=%d artists=%d)",
-		len(data.Playlists), len(data.Albums), len(data.Artists))
+	log.Printf("hqclient: synced catalog to PBAP Contacts (playlists=%d albums=%d artists=%d, total_map=%d)",
+		len(data.Playlists), len(data.Albums), len(data.Artists), len(newMap))
+	return true
+}
+
+type catalogPlaylistItem struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+type catalogAlbumItem struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Artist string `json:"artist"`
+}
+
+type catalogArtistItem struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func (c *Client) snapshotCatalog() map[string]catalogEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]catalogEntry, len(c.catalog))
+	for k, v := range c.catalog {
+		out[k] = v
+	}
+	return out
+}
+
+func canonicalCatalogID(kind, id string) string {
+	id = strings.TrimSpace(id)
+	if kind == "artist" {
+		id = strings.TrimPrefix(id, "MPLA")
+	}
+	return id
+}
+
+func stableCatalogNumber(kind, canonID string, used map[string]bool) string {
+	prefix := "2"
+	switch kind {
+	case "album":
+		prefix = "3"
+	case "artist":
+		prefix = "4"
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(kind))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(canonID))
+	slot := h.Sum32() % 1000000
+	for i := uint32(0); i < 1000000; i++ {
+		num := fmt.Sprintf("%s%06d", prefix, (slot+i)%1000000)
+		if !used[num] {
+			used[num] = true
+			return num
+		}
+	}
+	return fmt.Sprintf("%s%06d", prefix, slot)
+}
+
+// buildStableCatalog assigns deterministic 7-digit phone numbers (2xxxxxx/3xxxxxx/4xxxxxx)
+// derived from each item's canonical YouTube Music ID so that PBAP contact numbers never shift
+// when YouTube Music changes list order or adds/removes items. Existing lookup mappings in prev
+// are preserved for items temporarily absent from the latest catalog response.
+func buildStableCatalog(
+	playlists []catalogPlaylistItem,
+	albums []catalogAlbumItem,
+	artists []catalogArtistItem,
+	prev map[string]catalogEntry,
+) (map[string]catalogEntry, []phone.Contact) {
+	type item struct {
+		kind    string
+		canonID string
+		title   string
+		label   string
+	}
+
+	seen := map[string]bool{}
+	var items []item
+
+	addItems := func(kind, prefixLabel string, raw []struct{ id, title string }) {
+		count := 0
+		for _, r := range raw {
+			if count >= 99 {
+				break
+			}
+			canon := canonicalCatalogID(kind, r.id)
+			if canon == "" {
+				continue
+			}
+			key := kind + ":" + canon
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			items = append(items, item{
+				kind:    kind,
+				canonID: canon,
+				title:   r.title,
+				label:   prefixLabel + r.title,
+			})
+			count++
+		}
+	}
+
+	rawPl := make([]struct{ id, title string }, len(playlists))
+	for i, p := range playlists {
+		rawPl[i] = struct{ id, title string }{id: p.ID, title: p.Title}
+	}
+	rawAl := make([]struct{ id, title string }, len(albums))
+	for i, a := range albums {
+		rawAl[i] = struct{ id, title string }{id: a.ID, title: a.Title}
+	}
+	rawAr := make([]struct{ id, title string }, len(artists))
+	for i, ar := range artists {
+		rawAr[i] = struct{ id, title string }{id: ar.ID, title: ar.Name}
+	}
+
+	addItems("playlist", "[Playlist] ", rawPl)
+	addItems("album", "[Album] ", rawAl)
+	addItems("artist", "[Artist] ", rawAr)
+
+	// Assign numbers in canonical (kind, canonID) order so even hash-collision probing is order-independent.
+	order := make([]int, len(items))
+	for i := range items {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		a, b := items[order[i]], items[order[j]]
+		if a.kind != b.kind {
+			return a.kind < b.kind
+		}
+		return a.canonID < b.canonID
+	})
+
+	newMap := make(map[string]catalogEntry, len(items)+len(prev))
+	for k, v := range prev {
+		newMap[k] = v
+	}
+
+	used := make(map[string]bool, len(items))
+	assigned := make([]string, len(items))
+	for _, idx := range order {
+		it := items[idx]
+		num := stableCatalogNumber(it.kind, it.canonID, used)
+		assigned[idx] = num
+		newMap[num] = catalogEntry{
+			Kind:  it.kind,
+			ID:    it.canonID,
+			Title: it.title,
+		}
+	}
+
+	contacts := make([]phone.Contact, 0, len(items))
+	for i, it := range items {
+		contacts = append(contacts, phone.Contact{
+			Name:   it.label,
+			Number: assigned[i],
+		})
+	}
+	return newMap, contacts
 }
 
 // HandleDial processes car HFP dials for catalog items (2xxx/3xxx/4xxx -> open & update Calls list)

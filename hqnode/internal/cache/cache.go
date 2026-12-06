@@ -27,9 +27,16 @@ type Manager struct {
 	maxBytes    int64
 	cookiesPath string
 	ytdlpBin    string
+	envWrapper  func([]string) []string
 
 	mu       sync.Mutex
 	inFlight map[string]*inflight
+}
+
+func (m *Manager) SetEnvWrapper(fn func([]string) []string) {
+	m.mu.Lock()
+	m.envWrapper = fn
+	m.mu.Unlock()
 }
 
 func NewManager(dir string, maxMB int, cookiesPath string) *Manager {
@@ -177,6 +184,12 @@ func (m *Manager) downloadAttempt(videoID string, useCookies bool) (string, erro
 
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, m.ytdlpBin, args...)
+	m.mu.Lock()
+	envFn := m.envWrapper
+	m.mu.Unlock()
+	if envFn != nil {
+		cmd.Env = envFn(os.Environ())
+	}
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		m.cleanupTmp(videoID)

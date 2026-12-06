@@ -26,6 +26,17 @@ if [ -f /etc/bluetooth/main.conf ]; then
 		sleep 2
 	fi
 fi
+if [ -f /usr/lib/firmware/bt_configure_pskey.ini ] && grep -q "g_sys_sco_transmit_mode = 0" /usr/lib/firmware/bt_configure_pskey.ini; then
+	cp -n /usr/lib/firmware/bt_configure_pskey.ini /usr/lib/firmware/bt_configure_pskey.ini.bak
+	sed -i "s/g_sys_sco_transmit_mode = 0/g_sys_sco_transmit_mode = 1/" /usr/lib/firmware/bt_configure_pskey.ini
+	/etc/init.d/mu300-bluetooth restart 2>/dev/null || true
+	sleep 5
+fi
+if [ -f /etc/init.d/bluetoothd ] && ! grep -q "procd_set_param respawn" /etc/init.d/bluetoothd; then
+	sed -i "/procd_set_param command/a \\	procd_set_param respawn 3600 5 0" /etc/init.d/bluetoothd
+	/etc/init.d/bluetoothd restart 2>/dev/null || true
+	sleep 2
+fi
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/
 /etc/init.d/f50-bt enable
 /etc/init.d/f50-bt restart

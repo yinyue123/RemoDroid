@@ -2,7 +2,16 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="HQNode">
+<meta name="theme-color" content="#0d0f12">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png">
 <title>HQNode — YouTube Music &amp; F50 Cast</title>
 <style>
   :root {
@@ -19,23 +28,35 @@
   * { box-sizing: border-box; }
   body {
     margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg); color: var(--text); padding-bottom: 112px;
+    background: var(--bg); color: var(--text); padding-bottom: calc(112px + env(safe-area-inset-bottom));
   }
   header {
     position: sticky; top: 0; z-index: 20;
     background: rgba(13, 15, 18, 0.92); backdrop-filter: blur(10px);
-    border-bottom: 1px solid var(--border); padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    padding: calc(12px + env(safe-area-inset-top)) 16px 12px 16px;
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   }
-  .brand { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .brand { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px; cursor: pointer; }
   .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
-  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tabs { display: flex; gap: 6px; flex-wrap: nowrap; align-items: center; }
   .tab {
+    position: relative;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
     background: transparent; color: var(--muted); border: 1px solid transparent;
-    padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 13px; font-weight: 500;
+    width: 40px; height: 38px; padding: 0; border-radius: 10px; cursor: pointer;
+    font-size: 13px; font-weight: 500; transition: background 0.12s, color 0.12s;
   }
+  .tab svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
   .tab:hover { color: var(--text); background: var(--panel); }
   .tab.active { color: #fff; background: var(--panel-hover); border-color: var(--border); }
+  .tab .badge {
+    position: absolute; top: 2px; right: 2px;
+    min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+    background: var(--accent); color: #fff; font-size: 10px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; line-height: 1;
+  }
+  .tab .badge:empty { display: none; }
 
   main { max-width: 980px; margin: 0 auto; padding: 18px 16px; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
@@ -53,6 +74,25 @@
   button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button.btn.primary:hover { background: var(--accent-hover); }
   button.btn.sm { padding: 5px 10px; font-size: 12px; }
+  .controls button.btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 36px; height: 36px; padding: 0; border-radius: 50%;
+  }
+  .controls button.btn.primary { width: 40px; height: 40px; }
+  .controls button.btn svg { width: 18px; height: 18px; fill: currentColor; display: block; }
+  button.btn.loading {
+    display: inline-flex; align-items: center; gap: 7px;
+    background: #1e293b; border-color: #3b82f6; color: #93c5fd;
+    cursor: progress;
+  }
+  .spinner {
+    width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid rgba(147, 197, 253, 0.3);
+    border-top-color: #60a5fa;
+    animation: hqspin 0.7s linear infinite;
+    display: inline-block; flex-shrink: 0;
+  }
+  @keyframes hqspin { to { transform: rotate(360deg); } }
 
   .notice {
     position: sticky; top: 60px; z-index: 25;
@@ -106,7 +146,8 @@
   .player-bar {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
     background: rgba(20, 23, 30, 0.96); backdrop-filter: blur(12px);
-    border-top: 1px solid var(--border); padding: 10px 16px;
+    border-top: 1px solid var(--border);
+    padding: 10px 16px calc(10px + env(safe-area-inset-bottom)) 16px;
   }
   .player-inner {
     max-width: 980px; margin: 0 auto;
@@ -138,20 +179,34 @@
 <body>
 
 <header>
-  <div class="brand"><span class="dot"></span> HQNode</div>
+  <div class="brand" id="brand-home" title="Library"><span class="dot"></span> HQNode</div>
   <nav class="tabs">
-    <button class="tab active" data-tab="search">Search</button>
-    <button class="tab" data-tab="liked">Liked Music</button>
-    <button class="tab" data-tab="playlists">Library</button>
-    <button class="tab" data-tab="queue">Queue (<span id="q-count">0</span>)</button>
-    <button class="tab" data-tab="settings">Settings</button>
+    <button class="tab active" data-tab="playlists" title="Library" aria-label="Library">
+      <svg viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+    </button>
+    <button class="tab" data-tab="liked" title="Liked Music" aria-label="Liked Music">
+      <svg viewBox="0 0 24 24"><path d="M12 20.5s-7-4.5-9-9a5.2 5.2 0 0 1 9-3.5 5.2 5.2 0 0 1 9 3.5c-2 4.5-9 9-9 9z"/></svg>
+    </button>
+    <button class="tab" data-tab="search" title="Search" aria-label="Search">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4.2-4.2"/></svg>
+    </button>
+    <button class="tab" data-tab="queue" title="Queue" aria-label="Queue">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="18" cy="18" r="2"/></svg>
+      <span id="q-count" class="badge">0</span>
+    </button>
+    <button class="tab" data-tab="gemini" title="Gemini Live" aria-label="Gemini Live">
+      <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/></svg>
+    </button>
+    <button class="tab" data-tab="settings" title="Settings" aria-label="Settings">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
+    </button>
   </nav>
 </header>
 
 <main>
   <div id="notice" class="notice"></div>
 
-  <section id="tab-search">
+  <section id="tab-search" style="display:none;">
     <div class="row">
       <input id="search-input" type="text" class="grow" placeholder="Search YouTube Music songs, or paste a playlist URL...">
       <select id="search-filter">
@@ -174,7 +229,7 @@
     <div id="liked-results" class="track-list"></div>
   </section>
 
-  <section id="tab-playlists" style="display:none;">
+  <section id="tab-playlists">
     <div class="subtabs">
       <button class="subtab active" data-lib="albums">Albums</button>
       <button class="subtab" data-lib="artists">Artists</button>
@@ -208,6 +263,20 @@
     <div id="queue-list" class="track-list"></div>
   </section>
 
+  <section id="tab-gemini" style="display:none;">
+    <div class="card" style="text-align:center;padding:28px 20px;">
+      <h3 style="margin-top:0;font-size:20px;">Gemini Live 实时语音对话</h3>
+      <p class="muted" id="gem-call-status" style="margin:8px 0 20px;font-size:15px;">点击下方按钮开始通话（支持随时打断）</p>
+      <div style="max-width:280px;margin:0 auto 20px;height:8px;background:var(--border);border-radius:999px;overflow:hidden;">
+        <div id="gem-mic-bar" style="height:100%;width:0%;background:var(--green);transition:width 60ms linear;"></div>
+      </div>
+      <div class="row" style="justify-content:center;gap:12px;margin-bottom:0;">
+        <button id="gem-call-btn" class="btn primary" style="min-width:160px;padding:12px 24px;font-size:16px;">开始通话</button>
+        <button id="gem-mute-btn" class="btn" style="display:none;padding:12px 18px;font-size:15px;">静音</button>
+      </div>
+    </div>
+  </section>
+
   <section id="tab-settings" style="display:none;">
     <div class="card">
       <h3>YouTube Music Cookies (for Liked Songs &amp; Playlists)</h3>
@@ -220,6 +289,32 @@
       <div class="row" style="margin-top:10px;margin-bottom:0;">
         <button id="save-cookies" class="btn primary">Save &amp; Verify Cookies</button>
         <button id="clear-cookies" class="btn">Remove Cookies</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Gemini Live Voice Call (Dial 1003 "00 Gemini" in Car)</h3>
+      <p class="muted">
+        Configure your Google AI Studio API Key so dialing <code>1003</code> (<strong>00 Gemini</strong>) on your car head unit opens a real-time voice call with Gemini Live.
+        Status: <strong id="gemini-status">Checking...</strong>
+      </p>
+      <div class="row">
+        <input id="gemini-apikey" type="password" placeholder="Gemini API Key (AIza...) — leave blank to keep existing" style="flex:1;" />
+      </div>
+      <div class="row">
+        <input id="gemini-model" type="text" placeholder="Model (e.g. models/gemini-2.5-flash-native-audio-preview-12-2025)" style="flex:2;" />
+        <select id="gemini-voice" style="flex:1;">
+          <option value="Aoede">Aoede</option>
+          <option value="Puck">Puck</option>
+          <option value="Charon">Charon</option>
+          <option value="Kore">Kore</option>
+          <option value="Fenrir">Fenrir</option>
+        </select>
+      </div>
+      <textarea id="gemini-prompt" rows="3" style="width:100%;font-size:13px;" placeholder="System instruction for in-car voice assistant..."></textarea>
+      <div class="row" style="margin-top:10px;margin-bottom:0;">
+        <button id="save-gemini" class="btn primary">Save Gemini Settings</button>
+        <button id="clear-gemini" class="btn">Remove API Key</button>
       </div>
     </div>
 
@@ -243,9 +338,9 @@
       </div>
 
       <div class="controls">
-        <button id="btn-prev" class="btn sm">&#9664;&#9664;</button>
-        <button id="btn-play" class="btn primary sm">Play</button>
-        <button id="btn-next" class="btn sm">&#9654;&#9654;</button>
+        <button id="btn-prev" class="btn sm" title="Previous" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
+        <button id="btn-play" class="btn primary sm" title="Play" aria-label="Play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button>
+        <button id="btn-next" class="btn sm" title="Next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zm10-12v12h2V6h-2z"/></svg></button>
       </div>
 
       <div class="target-box">
@@ -286,7 +381,7 @@ let likedTracks = [];
 let currentPlaylistTracks = [];
 let seeking = false;
 let ws = null;
-let viewState = { tab: 'search', lib: 'albums', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
+let viewState = { tab: 'playlists', lib: 'albums', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
 
 function saveViewState(patch) {
   Object.assign(viewState, patch || {});
@@ -415,7 +510,13 @@ function syncAudioWithState() {
     $('np-img').style.visibility = 'hidden';
   }
 
-  $('btn-play').textContent = state.status === 'playing' ? 'Pause' : 'Play';
+  const isPlaying = state.status === 'playing';
+  const playBtn = $('btn-play');
+  playBtn.title = isPlaying ? 'Pause' : 'Play';
+  playBtn.setAttribute('aria-label', playBtn.title);
+  playBtn.innerHTML = isPlaying
+    ? '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>'
+    : '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
   $('vol-bar').value = state.volume;
   audio.volume = (state.volume || 80) / 100;
 
@@ -517,19 +618,114 @@ async function doSearch() {
 $('search-btn').onclick = doSearch;
 $('search-input').onkeydown = e => { if (e.key === 'Enter') doSearch(); };
 
-// Liked Music
-async function loadLiked() {
-  showNotice('Loading Liked Music...');
+// Per-page cache (in-memory + localStorage) for instant tab/detail switching (stale-while-revalidate)
+const pageCacheMem = new Map();
+const PAGE_CACHE_PREFIX = 'hqnode_page_cache_v1_';
+
+function readPageCache(key) {
+  if (pageCacheMem.has(key)) return pageCacheMem.get(key);
   try {
-    const data = await api('/api/library/liked?limit=150');
-    likedTracks = data.tracks || [];
-    showNotice('');
-    renderTrackList($('liked-results'), likedTracks, idx => {
-      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: likedTracks, index: idx }) });
-    });
-  } catch (e) {
-    showNotice(e.message, true);
+    const raw = localStorage.getItem(PAGE_CACHE_PREFIX + key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    pageCacheMem.set(key, parsed);
+    return parsed;
+  } catch {
+    return null;
   }
+}
+
+function writePageCache(key, data) {
+  pageCacheMem.set(key, data);
+  try {
+    localStorage.setItem(PAGE_CACHE_PREFIX + key, JSON.stringify(data));
+  } catch {}
+}
+
+function setRefreshLoading(btn, loading, text) {
+  if (!btn) return;
+  if (loading) {
+    btn.classList.add('loading');
+    btn.innerHTML = `<span class="spinner"></span><span>${text || 'Loading...'}</span>`;
+  } else {
+    btn.classList.remove('loading');
+    btn.textContent = 'Refresh';
+  }
+}
+
+function appendQuery(url, kv) {
+  return url + (url.includes('?') ? '&' : '?') + kv;
+}
+
+// Stale-while-revalidate backed by BOTH backend MetaCache (?cache=1) and browser localStorage:
+// 1) Immediately show local cache if present (0ms)
+// 2) Simultaneously fetch backend cached copy (?cache=1, ~20ms, works across all devices/browsers)
+// 3) Simultaneously fetch fresh copy from YouTube (?refresh=1) while showing top Loading button,
+//    then replace UI with fresh data once it arrives.
+async function fetchCachedThenFresh(url, localKey, isCurrent, onData, onEmpty, refreshBtn) {
+  let renderedFresh = false;
+  let hasShownAny = false;
+
+  const localCached = readPageCache(localKey);
+  if (localCached) {
+    hasShownAny = true;
+    onData(localCached);
+  } else if (onEmpty) {
+    onEmpty();
+  }
+
+  setRefreshLoading(refreshBtn, true, 'Loading...');
+
+  // 1) Fast backend cache fetch (?cache=1 -> 200 JSON or 204 No Content)
+  const cachePromise = (async () => {
+    try {
+      const headers = {};
+      if (token) headers['Authorization'] = 'Bearer ' + token;
+      const res = await fetch(appendQuery(url, 'cache=1'), { headers, credentials: 'same-origin' });
+      if (res.status !== 200) return;
+      const data = await res.json();
+      if (!isCurrent() || renderedFresh) return;
+      writePageCache(localKey, data);
+      hasShownAny = true;
+      onData(data);
+    } catch {}
+  })();
+
+  // 2) Fresh YouTube fetch (?refresh=1)
+  try {
+    const data = await api(appendQuery(url, 'refresh=1'));
+    if (!isCurrent()) return;
+    renderedFresh = true;
+    writePageCache(localKey, data);
+    showNotice('');
+    onData(data);
+  } catch (e) {
+    if (!isCurrent()) return;
+    await cachePromise;
+    if (!isCurrent()) return;
+    showNotice(e.message, true);
+  } finally {
+    if (isCurrent()) setRefreshLoading(refreshBtn, false);
+  }
+}
+
+// Liked Music
+let likedLoadGen = 0;
+async function loadLiked() {
+  const gen = ++likedLoadGen;
+  await fetchCachedThenFresh(
+    '/api/library/liked?limit=150',
+    'liked',
+    () => gen === likedLoadGen,
+    data => {
+      likedTracks = data.tracks || [];
+      renderTrackList($('liked-results'), likedTracks, idx => {
+        api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: likedTracks, index: idx }) });
+      });
+    },
+    () => { $('liked-results').innerHTML = '<div class="muted">Loading Liked Music...</div>'; },
+    $('liked-refresh')
+  );
 }
 $('liked-refresh').onclick = loadLiked;
 $('liked-play-all').onclick = () => {
@@ -539,6 +735,8 @@ $('liked-play-all').onclick = () => {
 
 // Library (Albums / Artists / Playlists / Songs)
 let currentLibTab = 'albums';
+let currentLibDetail = null; // { type: 'album'|'artist'|'playlist', id, title }
+let libLoadGen = 0;
 
 function resetLibraryContainers() {
   $('pl-back').style.display = 'none';
@@ -548,77 +746,95 @@ function resetLibraryContainers() {
   $('pl-grid').style.display = 'grid';
 }
 
+function renderArtistsGrid(grid, artists) {
+  grid.innerHTML = '';
+  if (!artists.length) {
+    grid.innerHTML = '<div class="muted">No artists found.</div>';
+    return;
+  }
+  artists.forEach(a => {
+    const card = document.createElement('div');
+    card.className = 'pl-card artist-card';
+    card.innerHTML = `<img src="${a.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+    card.querySelector('.title').textContent = a.name;
+    card.querySelector('.cnt').textContent = a.subscribers || 'Artist';
+    card.onclick = () => openArtist(a.id, a.name);
+    grid.appendChild(card);
+  });
+}
+
+function renderPlaylistsGrid(grid, playlists) {
+  grid.innerHTML = '';
+  if (!playlists.length) {
+    grid.innerHTML = '<div class="muted">No playlists found.</div>';
+    return;
+  }
+  playlists.forEach(p => {
+    const card = document.createElement('div');
+    card.className = 'pl-card';
+    card.innerHTML = `<img src="${p.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+    card.querySelector('.title').textContent = p.title;
+    card.querySelector('.cnt').textContent = p.count ? (p.count + ' tracks') : 'Playlist';
+    card.onclick = () => openPlaylist(p.id, p.title);
+    grid.appendChild(card);
+  });
+}
+
+function renderLibraryTabData(tab, data) {
+  if (tab === 'albums') {
+    renderAlbumGrid($('pl-grid'), data.albums || []);
+  } else if (tab === 'artists') {
+    renderArtistsGrid($('pl-grid'), data.artists || []);
+  } else if (tab === 'songs') {
+    currentPlaylistTracks = data.tracks || [];
+    $('pl-play-all').style.display = currentPlaylistTracks.length ? 'inline-block' : 'none';
+    renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
+      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
+    });
+  } else {
+    renderPlaylistsGrid($('pl-grid'), data.playlists || []);
+  }
+}
+
 async function loadLibrary(kind) {
   if (kind) currentLibTab = kind;
-  saveViewState({ tab: 'playlists', lib: currentLibTab, detailType: '', detailId: '', detailTitle: '' });
+  currentLibDetail = null;
+  const tab = currentLibTab;
+  const gen = ++libLoadGen;
+  saveViewState({ tab: 'playlists', lib: tab, detailType: '', detailId: '', detailTitle: '' });
   document.querySelectorAll('.subtab').forEach(b => {
-    b.classList.toggle('active', b.dataset.lib === currentLibTab);
+    b.classList.toggle('active', b.dataset.lib === tab);
   });
   resetLibraryContainers();
+  showNotice('');
 
-  if (currentLibTab === 'albums') {
-    $('pl-header').textContent = 'Your Library Albums';
-    showNotice('Loading Albums...');
-    try {
-      const data = await api('/api/library/albums');
-      showNotice('');
-      renderAlbumGrid($('pl-grid'), data.albums || []);
-    } catch (e) { showNotice(e.message, true); }
-  } else if (currentLibTab === 'artists') {
-    $('pl-header').textContent = 'Your Subscribed & Library Artists';
-    showNotice('Loading Artists...');
-    try {
-      const data = await api('/api/library/artists');
-      showNotice('');
-      const grid = $('pl-grid');
-      grid.innerHTML = '';
-      if (!(data.artists || []).length) {
-        grid.innerHTML = '<div class="muted">No artists found.</div>';
-        return;
-      }
-      data.artists.forEach(a => {
-        const card = document.createElement('div');
-        card.className = 'pl-card artist-card';
-        card.innerHTML = `<img src="${a.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
-        card.querySelector('.title').textContent = a.name;
-        card.querySelector('.cnt').textContent = a.subscribers || 'Artist';
-        card.onclick = () => openArtist(a.id, a.name);
-        grid.appendChild(card);
-      });
-    } catch (e) { showNotice(e.message, true); }
-  } else if (currentLibTab === 'songs') {
-    $('pl-header').textContent = 'Your Library Songs';
+  const meta = {
+    albums:    { header: 'Your Library Albums',               url: '/api/library/albums',    cacheKey: 'lib:albums' },
+    artists:   { header: 'Your Subscribed & Library Artists', url: '/api/library/artists',   cacheKey: 'lib:artists' },
+    songs:     { header: 'Your Library Songs',                url: '/api/library/songs',     cacheKey: 'lib:songs' },
+    playlists: { header: 'Your Library Playlists',            url: '/api/library/playlists', cacheKey: 'lib:playlists' },
+  }[tab] || { header: 'Your Library Playlists', url: '/api/library/playlists', cacheKey: 'lib:playlists' };
+
+  $('pl-header').textContent = meta.header;
+  if (tab === 'songs') {
     $('pl-grid').style.display = 'none';
     $('pl-tracks').style.display = 'flex';
-    showNotice('Loading Library Songs...');
-    try {
-      const data = await api('/api/library/songs');
-      showNotice('');
-      currentPlaylistTracks = data.tracks || [];
-      $('pl-play-all').style.display = currentPlaylistTracks.length ? 'inline-block' : 'none';
-      renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
-        api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
-      });
-    } catch (e) { showNotice(e.message, true); }
-  } else {
-    $('pl-header').textContent = 'Your Library Playlists';
-    showNotice('Loading Playlists...');
-    try {
-      const data = await api('/api/library/playlists');
-      showNotice('');
-      const grid = $('pl-grid');
-      grid.innerHTML = '';
-      (data.playlists || []).forEach(p => {
-        const card = document.createElement('div');
-        card.className = 'pl-card';
-        card.innerHTML = `<img src="${p.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
-        card.querySelector('.title').textContent = p.title;
-        card.querySelector('.cnt').textContent = p.count ? (p.count + ' tracks') : 'Playlist';
-        card.onclick = () => openPlaylist(p.id, p.title);
-        grid.appendChild(card);
-      });
-    } catch (e) { showNotice(e.message, true); }
   }
+
+  await fetchCachedThenFresh(
+    meta.url,
+    meta.cacheKey,
+    () => gen === libLoadGen,
+    data => renderLibraryTabData(tab, data),
+    () => {
+      if (tab === 'songs') {
+        $('pl-tracks').innerHTML = '<div class="muted">Loading...</div>';
+      } else {
+        $('pl-grid').innerHTML = '<div class="muted">Loading...</div>';
+      }
+    },
+    $('pl-refresh')
+  );
 }
 
 function renderAlbumGrid(grid, albums) {
@@ -638,75 +854,131 @@ function renderAlbumGrid(grid, albums) {
   });
 }
 
+function renderAlbumDetail(title, data) {
+  currentPlaylistTracks = data.tracks || [];
+  $('pl-header').textContent = data.title || title;
+  $('pl-grid').style.display = 'none';
+  $('artist-albums-wrap').style.display = 'none';
+  $('pl-tracks').style.display = 'flex';
+  $('pl-back').style.display = 'inline-block';
+  $('pl-play-all').style.display = currentPlaylistTracks.length ? 'inline-block' : 'none';
+  renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
+    api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
+  });
+}
+
 async function openAlbum(id, title) {
+  const gen = ++libLoadGen;
+  currentLibDetail = { type: 'album', id, title };
   saveViewState({ tab: 'playlists', lib: currentLibTab, detailType: 'album', detailId: id, detailTitle: title });
-  showNotice('Loading album "' + title + '"...');
-  try {
-    const data = await api('/api/album?id=' + encodeURIComponent(id));
-    showNotice('');
-    currentPlaylistTracks = data.tracks || [];
-    $('pl-header').textContent = data.title || title;
-    $('pl-grid').style.display = 'none';
+  showNotice('');
+  await fetchCachedThenFresh(
+    '/api/album?id=' + encodeURIComponent(id),
+    'album:' + id,
+    () => gen === libLoadGen,
+    data => renderAlbumDetail(title, data),
+    () => {
+      $('pl-header').textContent = title || 'Album';
+      $('pl-grid').style.display = 'none';
+      $('artist-albums-wrap').style.display = 'none';
+      $('pl-tracks').style.display = 'flex';
+      $('pl-back').style.display = 'inline-block';
+      $('pl-play-all').style.display = 'none';
+      $('pl-tracks').innerHTML = '<div class="muted">Loading album...</div>';
+    },
+    $('pl-refresh')
+  );
+}
+
+function renderArtistDetail(name, data) {
+  currentPlaylistTracks = data.tracks || [];
+  $('pl-header').textContent = data.name || name;
+  $('pl-grid').style.display = 'none';
+  $('pl-tracks').style.display = 'flex';
+  $('pl-back').style.display = 'inline-block';
+  $('pl-play-all').style.display = currentPlaylistTracks.length ? 'inline-block' : 'none';
+  renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
+    api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
+  });
+  if ((data.albums || []).length) {
+    $('artist-albums-wrap').style.display = 'block';
+    renderAlbumGrid($('artist-albums-grid'), data.albums);
+  } else {
     $('artist-albums-wrap').style.display = 'none';
-    $('pl-tracks').style.display = 'flex';
-    $('pl-back').style.display = 'inline-block';
-    $('pl-play-all').style.display = 'inline-block';
-    renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
-      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
-    });
-  } catch (e) { showNotice(e.message, true); }
+  }
 }
 
 async function openArtist(id, name) {
+  const gen = ++libLoadGen;
+  currentLibDetail = { type: 'artist', id, title: name };
   saveViewState({ tab: 'playlists', lib: currentLibTab, detailType: 'artist', detailId: id, detailTitle: name });
-  showNotice('Loading artist "' + name + '"...');
-  try {
-    const data = await api('/api/artist?id=' + encodeURIComponent(id));
-    showNotice('');
-    currentPlaylistTracks = data.tracks || [];
-    $('pl-header').textContent = data.name || name;
-    $('pl-grid').style.display = 'none';
-    $('pl-tracks').style.display = 'flex';
-    $('pl-back').style.display = 'inline-block';
-    $('pl-play-all').style.display = currentPlaylistTracks.length ? 'inline-block' : 'none';
-    renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
-      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
-    });
-    if ((data.albums || []).length) {
-      $('artist-albums-wrap').style.display = 'block';
-      renderAlbumGrid($('artist-albums-grid'), data.albums);
-    } else {
+  showNotice('');
+  await fetchCachedThenFresh(
+    '/api/artist?id=' + encodeURIComponent(id),
+    'artist:' + id,
+    () => gen === libLoadGen,
+    data => renderArtistDetail(name, data),
+    () => {
+      $('pl-header').textContent = name || 'Artist';
+      $('pl-grid').style.display = 'none';
       $('artist-albums-wrap').style.display = 'none';
-    }
-  } catch (e) { showNotice(e.message, true); }
+      $('pl-tracks').style.display = 'flex';
+      $('pl-back').style.display = 'inline-block';
+      $('pl-play-all').style.display = 'none';
+      $('pl-tracks').innerHTML = '<div class="muted">Loading artist...</div>';
+    },
+    $('pl-refresh')
+  );
+}
+
+function renderPlaylistDetail(title, data) {
+  currentPlaylistTracks = data.tracks || [];
+  $('pl-header').textContent = data.title || title;
+  $('pl-grid').style.display = 'none';
+  $('artist-albums-wrap').style.display = 'none';
+  $('pl-tracks').style.display = 'flex';
+  $('pl-back').style.display = 'inline-block';
+  $('pl-play-all').style.display = currentPlaylistTracks.length ? 'inline-block' : 'none';
+  renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
+    api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
+  });
 }
 
 async function openPlaylist(id, title) {
+  const gen = ++libLoadGen;
+  currentLibDetail = { type: 'playlist', id, title };
   saveViewState({ tab: 'playlists', lib: currentLibTab, detailType: 'playlist', detailId: id, detailTitle: title });
-  showNotice('Loading playlist "' + title + '"...');
-  try {
-    const data = await api('/api/playlist?id=' + encodeURIComponent(id));
-    showNotice('');
-    currentPlaylistTracks = data.tracks || [];
-    $('pl-header').textContent = data.title || title;
-    $('pl-grid').style.display = 'none';
-    $('artist-albums-wrap').style.display = 'none';
-    $('pl-tracks').style.display = 'flex';
-    $('pl-back').style.display = 'inline-block';
-    $('pl-play-all').style.display = 'inline-block';
-    renderTrackList($('pl-tracks'), currentPlaylistTracks, idx => {
-      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: idx }) });
-    });
-  } catch (e) {
-    showNotice(e.message, true);
-  }
+  showNotice('');
+  await fetchCachedThenFresh(
+    '/api/playlist?id=' + encodeURIComponent(id),
+    'playlist:' + id,
+    () => gen === libLoadGen,
+    data => renderPlaylistDetail(title, data),
+    () => {
+      $('pl-header').textContent = title || 'Playlist';
+      $('pl-grid').style.display = 'none';
+      $('artist-albums-wrap').style.display = 'none';
+      $('pl-tracks').style.display = 'flex';
+      $('pl-back').style.display = 'inline-block';
+      $('pl-play-all').style.display = 'none';
+      $('pl-tracks').innerHTML = '<div class="muted">Loading playlist...</div>';
+    },
+    $('pl-refresh')
+  );
 }
 
 document.querySelectorAll('.subtab').forEach(btn => {
   btn.onclick = () => loadLibrary(btn.dataset.lib);
 });
 function loadPlaylists() { loadLibrary(currentLibTab); }
-$('pl-refresh').onclick = () => loadLibrary(currentLibTab);
+$('pl-refresh').onclick = () => {
+  if (currentLibDetail) {
+    if (currentLibDetail.type === 'album') return openAlbum(currentLibDetail.id, currentLibDetail.title);
+    if (currentLibDetail.type === 'artist') return openArtist(currentLibDetail.id, currentLibDetail.title);
+    if (currentLibDetail.type === 'playlist') return openPlaylist(currentLibDetail.id, currentLibDetail.title);
+  }
+  loadLibrary(currentLibTab);
+};
 $('pl-back').onclick = () => loadLibrary(currentLibTab);
 $('pl-play-all').onclick = () => {
   if (!currentPlaylistTracks.length) return;
@@ -737,6 +1009,13 @@ async function loadSettings() {
     $('cookie-status').style.color = st.has_cookies ? 'var(--green)' : 'var(--accent)';
     const mb = (st.cache_bytes / 1024 / 1024).toFixed(1);
     $('server-info').textContent = `yt-dlp: ${st.ytdlp_version} · Cached audio files: ${st.cache_files} (${mb} MB / ${st.cache_max_mb} MB max)`;
+    if (st.gemini) {
+      $('gemini-status').textContent = st.gemini.has_api_key ? 'Configured (Ready for dial 1003)' : 'Not configured';
+      $('gemini-status').style.color = st.gemini.has_api_key ? 'var(--green)' : 'var(--accent)';
+      $('gemini-model').value = st.gemini.model || '';
+      $('gemini-voice').value = st.gemini.voice || 'Aoede';
+      $('gemini-prompt').value = st.gemini.system_instruction || '';
+    }
   } catch (e) {
     showNotice(e.message, true);
   }
@@ -759,6 +1038,29 @@ $('clear-cookies').onclick = async () => {
   showNotice('Cookies removed.');
   loadSettings();
 };
+$('save-gemini').onclick = async () => {
+  try {
+    await api('/api/settings/gemini', {
+      method: 'POST',
+      body: JSON.stringify({
+        api_key: $('gemini-apikey').value.trim(),
+        model: $('gemini-model').value.trim(),
+        voice: $('gemini-voice').value,
+        system_instruction: $('gemini-prompt').value.trim(),
+      }),
+    });
+    $('gemini-apikey').value = '';
+    showNotice('Gemini Live settings saved!');
+    loadSettings();
+  } catch (e) {
+    showNotice('Save Gemini settings failed: ' + e.message, true);
+  }
+};
+$('clear-gemini').onclick = async () => {
+  await api('/api/settings/gemini', { method: 'DELETE' });
+  showNotice('Gemini API key removed.');
+  loadSettings();
+};
 $('clear-cache').onclick = async () => {
   const r = await api('/api/cache/clear', { method: 'POST' });
   showNotice(`Cleared ${r.removed} cached audio files.`);
@@ -768,7 +1070,7 @@ $('clear-cache').onclick = async () => {
 // Tabs
 function switchTab(tab, fromRestore) {
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  ['search', 'liked', 'playlists', 'queue', 'settings'].forEach(t => {
+  ['search', 'liked', 'playlists', 'queue', 'gemini', 'settings'].forEach(t => {
     $('tab-' + t).style.display = (t === tab) ? 'block' : 'none';
   });
   if (!fromRestore) saveViewState({ tab });
@@ -799,6 +1101,152 @@ function switchTab(tab, fromRestore) {
 document.querySelectorAll('.tab').forEach(btn => {
   btn.onclick = () => switchTab(btn.dataset.tab, false);
 });
+$('brand-home').onclick = () => switchTab('playlists', false);
+
+// Gemini Live Web Voice Call (16kHz uplink PCM -> HQNode /ws/gemini?hd=1 -> 24kHz HD downlink PCM)
+let gemWS = null;
+let gemCtx = null;
+let gemStream = null;
+let gemProc = null;
+let gemMuted = false;
+let gemNextPlayTime = 0;
+let gemActiveSources = [];
+
+function setGemStatus(text, color) {
+  const el = $('gem-call-status');
+  el.textContent = text;
+  el.style.color = color || '';
+}
+
+function flushGemPlayback() {
+  gemActiveSources.forEach(s => { try { s.stop(); } catch (_) {} });
+  gemActiveSources = [];
+  if (gemCtx) gemNextPlayTime = gemCtx.currentTime;
+}
+
+function stopGeminiCall(reason) {
+  flushGemPlayback();
+  if (gemProc) { try { gemProc.disconnect(); } catch (_) {} gemProc = null; }
+  if (gemStream) { gemStream.getTracks().forEach(t => t.stop()); gemStream = null; }
+  if (gemWS) { try { gemWS.close(); } catch (_) {} gemWS = null; }
+  if (gemCtx) { try { gemCtx.close(); } catch (_) {} gemCtx = null; }
+  gemMuted = false;
+  $('gem-mic-bar').style.width = '0%';
+  $('gem-call-btn').textContent = '开始通话';
+  $('gem-call-btn').classList.add('primary');
+  $('gem-mute-btn').style.display = 'none';
+  $('gem-mute-btn').textContent = '静音';
+  setGemStatus(reason || '通话已结束，点击开始新通话');
+}
+
+function downsampleTo16kInt16(floatBuf, srcRate) {
+  const ratio = srcRate / 16000;
+  const outLen = Math.floor(floatBuf.length / ratio);
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = floatBuf[idx] || 0;
+    const s1 = floatBuf[idx + 1] !== undefined ? floatBuf[idx + 1] : s0;
+    let v = s0 + (s1 - s0) * frac;
+    v = Math.max(-1, Math.min(1, v));
+    out[i] = v < 0 ? v * 32768 : v * 32767;
+  }
+  return out;
+}
+
+function playGemPCM24k(arrayBuf) {
+  if (!gemCtx) return;
+  const i16 = new Int16Array(arrayBuf);
+  if (i16.length === 0) return;
+  const f32 = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+  const ab = gemCtx.createBuffer(1, f32.length, 24000);
+  ab.getChannelData(0).set(f32);
+  const src = gemCtx.createBufferSource();
+  src.buffer = ab;
+  src.connect(gemCtx.destination);
+  const now = gemCtx.currentTime;
+  if (gemNextPlayTime < now + 0.02) gemNextPlayTime = now + 0.04;
+  src.start(gemNextPlayTime);
+  gemNextPlayTime += ab.duration;
+  gemActiveSources.push(src);
+  src.onended = () => {
+    gemActiveSources = gemActiveSources.filter(x => x !== src);
+  };
+}
+
+async function startGeminiCall() {
+  if (gemWS) { stopGeminiCall(); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return setGemStatus('当前浏览器不支持麦克风（需 HTTPS 环境）', 'var(--accent)');
+  }
+  $('gem-call-btn').textContent = '连接中...';
+  setGemStatus('正在请求麦克风权限并连接 Gemini Live...');
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    gemCtx = new AudioCtx();
+    if (gemCtx.state === 'suspended') await gemCtx.resume();
+    gemStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+    });
+  } catch (e) {
+    return stopGeminiCall('无法打开麦克风: ' + e.message);
+  }
+
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const ws = new WebSocket(proto + location.host + '/ws/gemini?hd=1');
+  ws.binaryType = 'arraybuffer';
+  gemWS = ws;
+
+  ws.onopen = () => setGemStatus('已连上 HQNode，等待 Gemini 响应...');
+  ws.onerror = () => stopGeminiCall('WebSocket 连接失败');
+  ws.onclose = () => { if (gemWS === ws) stopGeminiCall('通话已断开'); };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'ready') {
+          setGemStatus('通话中 · 直接说话即可', 'var(--green)');
+          $('gem-call-btn').textContent = '挂断';
+          $('gem-call-btn').classList.remove('primary');
+          $('gem-mute-btn').style.display = 'inline-block';
+          const source = gemCtx.createMediaStreamSource(gemStream);
+          const proc = gemCtx.createScriptProcessor(2048, 1, 1);
+          gemProc = proc;
+          proc.onaudioprocess = (e) => {
+            if (!gemWS || gemWS.readyState !== 1) return;
+            const input = e.inputBuffer.getChannelData(0);
+            let peak = 0;
+            for (let i = 0; i < input.length; i++) {
+              const a = Math.abs(input[i]);
+              if (a > peak) peak = a;
+            }
+            $('gem-mic-bar').style.width = (gemMuted ? 0 : Math.min(100, Math.round(peak * 220))) + '%';
+            if (gemMuted) return;
+            const pcm16 = downsampleTo16kInt16(input, gemCtx.sampleRate);
+            if (pcm16.length > 0) gemWS.send(pcm16.buffer);
+          };
+          source.connect(proc);
+          proc.connect(gemCtx.destination);
+        } else if (msg.type === 'interrupted') {
+          flushGemPlayback();
+        } else if (msg.type === 'error') {
+          stopGeminiCall('Gemini 报错: ' + msg.message);
+        }
+      } catch (_) {}
+    } else if (ev.data instanceof ArrayBuffer) {
+      playGemPCM24k(ev.data);
+    }
+  };
+}
+
+$('gem-call-btn').onclick = startGeminiCall;
+$('gem-mute-btn').onclick = () => {
+  gemMuted = !gemMuted;
+  $('gem-mute-btn').textContent = gemMuted ? '取消静音' : '静音';
+};
 
 // Auth modal
 $('token-submit').onclick = async () => {
@@ -836,11 +1284,14 @@ function initApp() {
     state = st;
     syncAudioWithState();
     connectWS();
-    switchTab(viewState.tab || 'search', true);
+    switchTab(viewState.tab || 'playlists', true);
   }).catch(() => {});
 }
 
 initApp();
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
 </script>
 </body>
 </html>

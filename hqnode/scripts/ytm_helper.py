@@ -299,11 +299,14 @@ def main():
                     raw = []
                 for a in raw:
                     bid = a.get("browseId")
-                    if not bid or bid in seen:
+                    if not bid:
                         continue
-                    seen.add(bid)
+                    canon = bid[4:] if bid.startswith("MPLA") else bid
+                    if canon in seen:
+                        continue
+                    seen.add(canon)
                     artists.append({
-                        "id": bid,
+                        "id": canon,
                         "name": a.get("artist") or a.get("name") or bid,
                         "subscribers": str(a.get("subscribers") or ""),
                         "thumbnail": pick_thumbnail(a),

@@ -6,17 +6,21 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"hqnode/internal/cache"
+	"hqnode/internal/gemini"
 	"hqnode/internal/hub"
+	"hqnode/internal/netcfg"
 	"hqnode/internal/ytm"
 	"hqnode/web"
 )
@@ -55,6 +59,9 @@ func main() {
 	helperPath := flag.String("helper", envOr("HQNODE_HELPER", "/app/scripts/ytm_helper.py"), "Path to ytm_helper.py")
 	cacheMB := flag.Int("cache-mb", envInt("HQNODE_CACHE_MB", 2048), "Max audio cache size in MB")
 	token := flag.String("token", envOr("HQNODE_TOKEN", ""), "Optional shared access token")
+	dnsServers := flag.String("dns", envOr("HQNODE_DNS", netcfg.DefaultDNS), "Comma-separated custom DNS servers (bypassing system DNS)")
+	outboundIface := flag.String("iface", envOr("HQNODE_IFACE", ""), "Optional outbound network interface name (e.g. eth0, wg0)")
+	dnsIface := flag.String("dns-iface", envOr("HQNODE_DNS_IFACE", ""), "Optional DNS resolution interface name (defaults to -iface)")
 	flag.Parse()
 
 	configDir := filepath.Join(*dataDir, "config")
@@ -62,9 +69,52 @@ func main() {
 	_ = os.MkdirAll(configDir, 0755)
 	_ = os.MkdirAll(cacheDir, 0755)
 
+	netMgr, err := netcfg.New(netcfg.Config{
+		DNS:           *dnsServers,
+		OutboundIface: *outboundIface,
+		DNSIface:      *dnsIface,
+	})
+	if err != nil {
+		log.Fatalf("hqnode: init netcfg failed: %v", err)
+	}
+	defer netMgr.Close()
+
 	ytmClient := ytm.NewClient(configDir, *helperPath)
+	ytmClient.EnvWrapper = netMgr.ProxyEnv
+	metaCache := ytm.NewMetaCache(filepath.Join(cacheDir, "meta"))
 	cacheMgr := cache.NewManager(cacheDir, *cacheMB, ytmClient.CookiesPath)
+	cacheMgr.SetEnvWrapper(netMgr.ProxyEnv)
 	playHub := hub.NewHub(cacheMgr, filepath.Join(configDir, "player_state.json"))
+	geminiMgr := gemini.NewManager(configDir)
+	geminiMgr.SetDialContext(netMgr.DialContext)
+
+	serveCached := func(w http.ResponseWriter, r *http.Request, key string, errStatus int, fetch func() (any, error)) {
+		if r.URL.Query().Get("cache") == "1" {
+			if raw, ok := metaCache.Get(key); ok {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("X-HQNode-Cache", "hit")
+				w.WriteHeader(200)
+				_, _ = w.Write(raw)
+				return
+			}
+			w.Header().Set("X-HQNode-Cache", "miss")
+			w.WriteHeader(204)
+			return
+		}
+		val, err := fetch()
+		if err != nil {
+			writeJSON(w, errStatus, map[string]string{"error": err.Error()})
+			return
+		}
+		if raw, err := metaCache.Set(key, val); err == nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("X-HQNode-Cache", "fresh")
+			w.WriteHeader(200)
+			_, _ = w.Write(raw)
+			return
+		}
+		writeJSON(w, 200, val)
+	}
 
 	authCheck := func(r *http.Request) bool {
 		if *token == "" {
@@ -148,6 +198,16 @@ func main() {
 		playHub.RegisterDevice(id, name, ws)
 	}))
 
+	// WebSocket for F50 HFP SCO / Web UI <-> Gemini Live bidirectional voice call
+	mux.HandleFunc("/ws/gemini", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := wsUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		hd := r.URL.Query().Get("hd") == "1"
+		geminiMgr.ServeBridge(ws, hd)
+	}))
+
 	// State & Settings
 	mux.HandleFunc("/api/state", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, playHub.Snapshot())
@@ -162,7 +222,29 @@ func main() {
 			"cache_bytes":   bytes,
 			"cache_max_mb":  *cacheMB,
 			"auth_enabled":  *token != "",
+			"gemini":        geminiMgr.Status(),
 		})
+	}))
+
+	mux.HandleFunc("/api/settings/gemini", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			if err := geminiMgr.ClearKey(); err != nil {
+				writeJSON(w, 500, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "gemini": geminiMgr.Status()})
+			return
+		}
+		var req gemini.Config
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		if err := geminiMgr.Save(req); err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "gemini": geminiMgr.Status()})
 	}))
 
 	mux.HandleFunc("/api/settings/cookies", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -210,22 +292,24 @@ func main() {
 
 	mux.HandleFunc("/api/library/liked", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		tracks, err := ytmClient.LikedSongs(limit)
-		if err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"title": "Liked Music", "tracks": tracks})
+		serveCached(w, r, "liked", 400, func() (any, error) {
+			tracks, err := ytmClient.LikedSongs(limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"title": "Liked Music", "tracks": tracks}, nil
+		})
 	}))
 
 	mux.HandleFunc("/api/library/playlists", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		pls, err := ytmClient.LibraryPlaylists(limit)
-		if err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"playlists": pls})
+		serveCached(w, r, "playlists", 400, func() (any, error) {
+			pls, err := ytmClient.LibraryPlaylists(limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"playlists": pls}, nil
+		})
 	}))
 
 	mux.HandleFunc("/api/playlist", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -235,12 +319,13 @@ func main() {
 			return
 		}
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		title, tracks, err := ytmClient.PlaylistTracks(pid, limit)
-		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"id": pid, "title": title, "tracks": tracks})
+		serveCached(w, r, "playlist:"+pid, 500, func() (any, error) {
+			title, tracks, err := ytmClient.PlaylistTracks(pid, limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"id": pid, "title": title, "tracks": tracks}, nil
+		})
 	}))
 
 	mux.HandleFunc("/api/radio", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -256,12 +341,13 @@ func main() {
 
 	mux.HandleFunc("/api/library/albums", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		albums, err := ytmClient.LibraryAlbums(limit)
-		if err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"albums": albums})
+		serveCached(w, r, "albums", 400, func() (any, error) {
+			albums, err := ytmClient.LibraryAlbums(limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"albums": albums}, nil
+		})
 	}))
 
 	mux.HandleFunc("/api/album", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -270,22 +356,24 @@ func main() {
 			writeJSON(w, 400, map[string]string{"error": "missing album id"})
 			return
 		}
-		title, tracks, err := ytmClient.AlbumTracks(id)
-		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"id": id, "title": title, "tracks": tracks})
+		serveCached(w, r, "album:"+id, 500, func() (any, error) {
+			title, tracks, err := ytmClient.AlbumTracks(id)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"id": id, "title": title, "tracks": tracks}, nil
+		})
 	}))
 
 	mux.HandleFunc("/api/library/artists", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		artists, err := ytmClient.LibraryArtists(limit)
-		if err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"artists": artists})
+		serveCached(w, r, "artists", 400, func() (any, error) {
+			artists, err := ytmClient.LibraryArtists(limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"artists": artists}, nil
+		})
 	}))
 
 	mux.HandleFunc("/api/artist", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -294,29 +382,43 @@ func main() {
 			writeJSON(w, 400, map[string]string{"error": "missing artist id"})
 			return
 		}
-		detail, err := ytmClient.ArtistDetail(id)
-		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, detail)
+		serveCached(w, r, "artist:"+id, 500, func() (any, error) {
+			return ytmClient.ArtistDetail(id)
+		})
 	}))
 
 	mux.HandleFunc("/api/library/songs", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		tracks, err := ytmClient.LibrarySongs(limit)
-		if err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"tracks": tracks})
+		serveCached(w, r, "songs", 400, func() (any, error) {
+			tracks, err := ytmClient.LibrarySongs(limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"tracks": tracks}, nil
+		})
 	}))
 
 	// Aggregated catalog for F50 Bluetooth PBAP Contacts (Playlists + Albums + Artists)
 	mux.HandleFunc("/api/device/catalog", requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		pls, _ := ytmClient.LibraryPlaylists(40)
-		albums, _ := ytmClient.LibraryAlbums(40)
-		artists, _ := ytmClient.LibraryArtists(40)
+		var (
+			pls     []ytm.Playlist
+			albums  []ytm.Album
+			artists []ytm.Artist
+			errP    error
+			errA    error
+			errAr   error
+			wg      sync.WaitGroup
+		)
+		wg.Add(3)
+		go func() { defer wg.Done(); pls, errP = ytmClient.LibraryPlaylists(40) }()
+		go func() { defer wg.Done(); albums, errA = ytmClient.LibraryAlbums(40) }()
+		go func() { defer wg.Done(); artists, errAr = ytmClient.LibraryArtists(40) }()
+		wg.Wait()
+		if errP != nil && errA != nil && errAr != nil {
+			log.Printf("hqnode: /api/device/catalog failed: playlists=%v albums=%v artists=%v", errP, errA, errAr)
+			writeJSON(w, 502, map[string]string{"error": "youtube music catalog unavailable"})
+			return
+		}
 		writeJSON(w, 200, map[string]any{
 			"playlists": pls,
 			"albums":    albums,
@@ -494,7 +596,8 @@ func main() {
 		http.ServeContent(w, r, filepath.Base(filePath), info.ModTime(), f)
 	}))
 
-	// Embedded Web UI
+	// Embedded Web UI & PWA assets
+	_ = mime.AddExtensionType(".webmanifest", "application/manifest+json")
 	webRoot, err := fs.Sub(web.FS, ".")
 	if err != nil {
 		log.Fatal(err)

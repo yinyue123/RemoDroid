@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -45,11 +46,18 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8088", "HTTP listen address")
 	flag.Parse()
 
+	var bt *bluetooth.Manager
+	setNotice := func(msg string) {
+		if bt != nil {
+			bt.SetNotice(msg)
+		}
+	}
+
 	ep := a2dp.NewEndpoint()
-	bt := bluetooth.NewManager()
-	netMgr := netmode.NewManager(bt.SetNotice)
+	netMgr := netmode.NewManager(setNotice)
 	pbapSrv := phone.NewPBAPServer()
-	hqCli := hqclient.NewClient(ep, pbapSrv, netMgr.Mode, bt.SetNotice)
+	// Load cached contacts/calls into PBAP before Bluetooth powers on or auto-connects.
+	hqCli := hqclient.NewClient(ep, pbapSrv, netMgr.Mode, setNotice)
 
 	var hfpSrv *phone.HFPServer
 	hfpSrv = phone.NewHFPServer(
@@ -72,12 +80,12 @@ func main() {
 				}
 			default:
 				if !hqCli.HandleDial(number) {
-					bt.SetNotice(fmt.Sprintf("Dialed %s (1001=Cellular, 1002=Hotspot, 2xxx-4xxx=Library, 5xxx=Track)", number))
+					setNotice(fmt.Sprintf("Dialed %s (1001=Cellular, 1002=Hotspot, 2xxx-4xxx=Library, 5xxx=Track)", number))
 				}
 			}
 		},
 		func(mac string) {
-			bt.SetNotice("Car phone link connected (" + mac + ")")
+			setNotice("Car phone link connected (" + mac + ")")
 		},
 		func(mac string) {
 			hqCli.OnBluetoothDisconnected()
@@ -91,6 +99,35 @@ func main() {
 			}
 		},
 	)
+
+	hfpSrv.SetVoiceCallHandler(func(ctx context.Context, mac, number string, onConnected func()) error {
+		hqCli.PausePlayback()
+		wsURL, token, err := hqCli.GeminiWSInfo()
+		if err != nil {
+			setNotice("Gemini call failed: " + err.Error())
+			return err
+		}
+		setNotice("Calling Gemini Live...")
+		err = phone.RunGeminiSCOCall(ctx, mac, wsURL, token, func() {
+			setNotice("Gemini Live connected (" + mac + ")")
+			if onConnected != nil {
+				onConnected()
+			}
+		})
+		if err != nil {
+			setNotice("Gemini call ended: " + err.Error())
+		} else {
+			setNotice("Gemini Live call ended")
+		}
+		return err
+	})
+
+	// Wait briefly for PBAP PSE registration before powering on / auto-connecting Bluetooth
+	// so Tesla always sees UUID 0x112F in SDP on initial connection.
+	if !pbapSrv.WaitRegistered(5 * time.Second) {
+		log.Printf("main: PBAP profile not yet registered after 5s; continuing startup")
+	}
+	bt = bluetooth.NewManager()
 
 	mux := http.NewServeMux()
 

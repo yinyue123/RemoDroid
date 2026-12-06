@@ -61,6 +61,7 @@ type Client struct {
 	HeadersPath string
 	YTDLPBin    string
 	PythonBin   string
+	EnvWrapper  func([]string) []string
 }
 
 func NewClient(configDir, helperPath string) *Client {
@@ -98,7 +99,11 @@ func (c *Client) runHelper(timeout time.Duration, args ...string) ([]byte, error
 	defer cancel()
 	cmdArgs := append([]string{c.HelperPath}, args...)
 	cmd := exec.CommandContext(ctx, c.PythonBin, cmdArgs...)
-	cmd.Env = append(os.Environ(), "HQNODE_YTM_HEADERS="+c.HeadersPath)
+	env := append(os.Environ(), "HQNODE_YTM_HEADERS="+c.HeadersPath)
+	if c.EnvWrapper != nil {
+		env = c.EnvWrapper(env)
+	}
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -185,7 +190,11 @@ func (c *Client) searchWithYTDLP(query string, limit int) ([]Track, error) {
 	if _, err := os.Stat(c.CookiesPath); err == nil {
 		args = append([]string{"--cookies", c.CookiesPath}, args...)
 	}
-	out, err := exec.CommandContext(ctx, c.YTDLPBin, args...).Output()
+	cmd := exec.CommandContext(ctx, c.YTDLPBin, args...)
+	if c.EnvWrapper != nil {
+		cmd.Env = c.EnvWrapper(os.Environ())
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("yt-dlp search failed: %w", err)
 	}

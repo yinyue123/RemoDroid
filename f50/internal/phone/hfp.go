@@ -2,6 +2,7 @@ package phone
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -49,6 +50,7 @@ type Contact struct {
 var DefaultContacts = []Contact{
 	{Handle: "1.vcf", Name: "00 Cellular Network", Number: "1001"},
 	{Handle: "2.vcf", Name: "00 Phone Hotspot", Number: "1002"},
+	{Handle: "3.vcf", Name: "00 Gemini Live", Number: "1003"},
 }
 
 // HFPStatus summarizes the virtual phone (HFP AG) state.
@@ -74,9 +76,28 @@ type HFPServer struct {
 	callActive   bool
 	callState    int // 2=dialing, 0=active
 	callNumber   string
+	voiceCancel  context.CancelFunc
 	onDial       func(mac, number string)
+	onVoiceCall  func(ctx context.Context, mac, number string, onConnected func()) error
 	onConnect    func(mac string)
 	onDisconnect func(mac string)
+}
+
+// SetVoiceCallHandler registers a handler for live bidirectional SCO voice calls (e.g. dial 1003 -> Gemini Live).
+func (s *HFPServer) SetVoiceCallHandler(fn func(ctx context.Context, mac, number string, onConnected func()) error) {
+	s.mu.Lock()
+	s.onVoiceCall = fn
+	s.mu.Unlock()
+}
+
+func (s *HFPServer) cancelVoiceCall() {
+	s.mu.Lock()
+	cancel := s.voiceCancel
+	s.voiceCancel = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func NewHFPServer(onDial func(mac, number string), onConnect, onDisconnect func(mac string)) *HFPServer {
@@ -99,7 +120,7 @@ func (s *HFPServer) registerLoop() {
 	for {
 		if err := s.tryRegister(); err != nil {
 			log.Printf("hfp: profile registration pending: %v", err)
-			time.Sleep(3 * time.Second)
+			time.Sleep(1 * time.Second)
 			continue
 		}
 		watchBlueZRestart(s.conn, func() {
@@ -109,7 +130,7 @@ func (s *HFPServer) registerLoop() {
 			s.deviceMAC = ""
 			s.mu.Unlock()
 		})
-		time.Sleep(2 * time.Second)
+		time.Sleep(1 * time.Second)
 	}
 }
 
@@ -136,11 +157,13 @@ func (s *HFPServer) tryRegister() error {
 	}
 
 	opts := map[string]dbus.Variant{
-		"Name":     dbus.MakeVariant("Hands-Free Voice Gateway"),
-		"Role":     dbus.MakeVariant("server"),
-		"Channel":  dbus.MakeVariant(hfpRFCOMMChannel),
-		"Version":  dbus.MakeVariant(uint16(0x0107)),
-		"Features": dbus.MakeVariant(uint16(0x0024)),
+		"Name":                  dbus.MakeVariant("Hands-Free Voice Gateway"),
+		"Role":                  dbus.MakeVariant("server"),
+		"Channel":               dbus.MakeVariant(hfpRFCOMMChannel),
+		"Version":               dbus.MakeVariant(uint16(0x0107)),
+		"Features":              dbus.MakeVariant(uint16(0x0024)),
+		"RequireAuthentication": dbus.MakeVariant(false),
+		"RequireAuthorization":  dbus.MakeVariant(false),
 	}
 	obj := conn.Object(bluezService, profileMgrPath)
 	call := obj.Call("org.bluez.ProfileManager1.RegisterProfile", 0, hfpProfilePath, hfpAGUUID, opts)
@@ -216,6 +239,7 @@ func (s *HFPServer) RequestDisconnection(device dbus.ObjectPath) *dbus.Error {
 
 func (s *HFPServer) serveRFCOMM(mac string, f *os.File) {
 	defer func() {
+		s.cancelVoiceCall()
 		_ = f.Close()
 		wasActive := false
 		s.mu.Lock()
@@ -310,14 +334,48 @@ func (s *HFPServer) handleATCommand(mac, cmd string, send func(...string)) {
 		num := sanitizeNumber(raw)
 		log.Printf("hfp [%s]: DIAL intercepted -> %q (raw=%q)", mac, num, raw)
 
+		s.cancelVoiceCall()
 		s.mu.Lock()
 		s.lastDialed = num
 		s.callActive = true
 		s.callState = 2 // dialing
 		s.callNumber = num
+		voiceHandler := s.onVoiceCall
 		s.mu.Unlock()
 
-		// Signal outgoing call; wait for onDial (up to 8s so Calls/och.vcf is updated before hangup),
+		// Live bidirectional SCO voice call (e.g. 1003 = Gemini Live)
+		if num == "1003" && voiceHandler != nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			s.mu.Lock()
+			s.voiceCancel = cancel
+			s.mu.Unlock()
+
+			send("OK")
+			send("+CIEV: 3,2")
+			go func() {
+				defer func() {
+					cancel()
+					s.mu.Lock()
+					s.voiceCancel = nil
+					s.callActive = false
+					s.callNumber = ""
+					s.mu.Unlock()
+					send("+CIEV: 3,0", "+CIEV: 2,0")
+				}()
+				onConnected := func() {
+					s.mu.Lock()
+					s.callState = 0 // active
+					s.mu.Unlock()
+					send("+CIEV: 2,1", "+CIEV: 3,0", "+VGS: 15", "+VGM: 15")
+				}
+				if err := voiceHandler(ctx, mac, num, onConnected); err != nil {
+					log.Printf("hfp [%s]: voice call (%s) ended with error: %v", mac, num, err)
+				}
+			}()
+			return
+		}
+
+		// Signal outgoing call; wait for onDial (up to 18s so Calls/och.vcf is updated before hangup),
 		// report real +CLCC active call, then end call so Tesla automatically re-fetches och.vcf!
 		send("OK")
 		send("+CIEV: 3,2")
@@ -367,6 +425,11 @@ func (s *HFPServer) handleATCommand(mac, cmd string, send func(...string)) {
 		}
 
 	case strings.HasPrefix(upper, "AT+CHUP"):
+		s.cancelVoiceCall()
+		s.mu.Lock()
+		s.callActive = false
+		s.callNumber = ""
+		s.mu.Unlock()
 		send("+CIEV: 3,0", "+CIEV: 2,0", "OK")
 
 	case strings.HasPrefix(upper, "AT+BCS="):
