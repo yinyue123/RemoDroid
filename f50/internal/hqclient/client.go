@@ -540,7 +540,25 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 	c.pushState()
 
 	go func() {
-		completed, err := c.ep.PlayHTTPStream(fullURL, cfg.Token)
+		const maxAttempts = 3
+		var completed bool
+		var err error
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			completed, err = c.ep.PlayHTTPStream(fullURL, cfg.Token)
+			c.mu.Lock()
+			stillMine := c.playGen == myGen
+			c.mu.Unlock()
+			if !stillMine {
+				return
+			}
+			if err == nil {
+				break
+			}
+			log.Printf("hqclient: playback attempt %d/%d failed for %s: %v", attempt, maxAttempts, trackID, err)
+			if attempt < maxAttempts {
+				time.Sleep(1500 * time.Millisecond)
+			}
+		}
 
 		c.mu.Lock()
 		stillMine := c.playGen == myGen
@@ -559,11 +577,12 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 			return
 		}
 		if err != nil {
-			log.Printf("hqclient: playback error for %s: %v", trackID, err)
+			log.Printf("hqclient: playback failed after %d attempts for %s: %v; requesting next track", maxAttempts, trackID, err)
 			_ = c.sendJSON(map[string]any{
 				"type":     "error",
 				"track_id": trackID,
-				"message":  err.Error(),
+				"message":  fmt.Sprintf("%v (retried %dx, skipping)", err, maxAttempts),
+				"skip":     true,
 			})
 			c.pushState()
 			return

@@ -82,6 +82,7 @@ type Hub struct {
 	status          string
 	position        int
 	lastSavedPos    int
+	consecSkips     int
 	volume          int
 
 	devices    map[string]*deviceConn
@@ -281,6 +282,7 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		NetMode     string `json:"net_mode"`
 		Action      string `json:"action"`
 		Message     string `json:"message"`
+		Skip        bool   `json:"skip"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
@@ -317,6 +319,9 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 			h.status = dc.info.Status
 			// Preserve saved playback position when a freshly-booted idle device reports track_id="" and position=0.
 			if msg.TrackID != "" || msg.Position > 0 {
+				if h.status == "playing" && dc.info.Position > 0 {
+					h.consecSkips = 0
+				}
 				h.position = dc.info.Position
 				diff := h.position - h.lastSavedPos
 				if diff < 0 {
@@ -335,6 +340,7 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		return
 
 	case "track_ended":
+		h.consecSkips = 0
 		shouldAdvance := h.target == devID && h.index >= 0 && h.index+1 < len(h.queue)
 		nextIdx := h.index + 1
 		if !shouldAdvance && h.target == devID {
@@ -363,11 +369,19 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		return
 
 	case "error":
-		log.Printf("hub: device %s reported error: %s", devID, msg.Message)
+		log.Printf("hub: device %s reported error: %s (skip=%v)", devID, msg.Message, msg.Skip)
 		devName := dc.info.Name
+		shouldSkip := false
+		nextIdx := h.index + 1
 		if h.target == devID {
-			h.status = "paused"
-			h.broadcastLocked()
+			if msg.Skip && h.index >= 0 && nextIdx < len(h.queue) && h.consecSkips < 10 {
+				h.consecSkips++
+				shouldSkip = true
+				log.Printf("hub: auto-skipping failed track %d -> %d (consecSkips=%d)", h.index, nextIdx, h.consecSkips)
+			} else {
+				h.status = "paused"
+				h.broadcastLocked()
+			}
 		}
 		errMsg := map[string]any{"type": "error", "device": devName, "message": msg.Message}
 		for wc := range h.webClients {
@@ -376,6 +390,9 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 			}(wc)
 		}
 		h.mu.Unlock()
+		if shouldSkip {
+			h.PlayIndex(nextIdx, 0)
+		}
 		return
 	}
 	h.mu.Unlock()
@@ -423,6 +440,7 @@ func (h *Hub) SetQueue(tracks []ytm.Track, startIndex int) {
 	}
 	h.index = startIndex
 	h.position = 0
+	h.consecSkips = 0
 	h.saveStateLocked()
 	h.broadcastLocked()
 	h.mu.Unlock()
