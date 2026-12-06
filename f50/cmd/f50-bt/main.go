@@ -150,16 +150,19 @@ func main() {
 	bt = bluetooth.NewManager()
 
 	// Network watchdog: while connected to the car, auto-reconnect to the configured phone hotspot
-	// if hotspot drops or if cellular has no internet for ~30s.
+	// if hotspot drops or if cellular has no internet for ~30s. After 5 consecutive failed attempts,
+	// stop auto-trying and stay in F50 Wi-Fi AP + Cellular mode so F50 remains manageable over Wi-Fi.
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		offlineCount := 0
+		failCount := 0
 		var lastAutoAttempt time.Time
 		for range ticker.C {
 			_, hfpConn, _, _ := hfpSrv.Status()
 			if !hfpConn && !ep.Status().Connected {
 				offlineCount = 0
+				failCount = 0
 				continue
 			}
 			netSt := netMgr.Status()
@@ -173,6 +176,10 @@ func main() {
 			}
 			if hqSt.Connected || netMgr.HasInternet(healthURL) {
 				offlineCount = 0
+				failCount = 0
+				continue
+			}
+			if failCount >= 5 {
 				continue
 			}
 			offlineCount++
@@ -192,10 +199,17 @@ func main() {
 			if netSt.Mode == netmode.ModeHotspot {
 				reason = "hotspot auto-reconnect"
 			}
-			log.Printf("main: watchdog detected no internet in %s mode; attempting phone hotspot (%s)", netSt.Mode, reason)
+			log.Printf("main: watchdog detected no internet in %s mode; attempting phone hotspot (%s, attempt %d/5)", netSt.Mode, reason, failCount+1)
 			if err := netMgr.SwitchToHotspot(reason); err == nil {
+				failCount = 0
 				hqCli.Reconnect()
 				ep.PlayTone("hotspot")
+			} else {
+				failCount++
+				if failCount >= 5 {
+					log.Printf("main: watchdog failed 5 consecutive times; keeping F50 Wi-Fi AP + Cellular mode until next connect")
+					_ = netMgr.SwitchToCellular("watchdog max retries reached")
+				}
 			}
 		}
 	}()
