@@ -730,6 +730,27 @@ func main() {
 			title, tracks, err = ytmClient.PlaylistTracks(req.ID, 60)
 		case "yt_playlist":
 			title, tracks, err = ytmClient.YouTubePlaylistTracks(req.ID, 60)
+		case "yt_home":
+			title = "YouTube Home"
+			if raw, ok := metaCache.Get("yt_home"); ok {
+				var cached struct {
+					Tracks []ytm.Track `json:"tracks"`
+				}
+				if json.Unmarshal(raw, &cached) == nil && len(cached.Tracks) > 0 {
+					tracks = cached.Tracks
+					go func() {
+						if fresh, e := ytmClient.YouTubeHome(40); e == nil && len(fresh) > 0 {
+							_, _ = metaCache.Set("yt_home", map[string]any{"tracks": fresh})
+						}
+					}()
+				}
+			}
+			if len(tracks) == 0 {
+				tracks, err = ytmClient.YouTubeHome(40)
+				if err == nil && len(tracks) > 0 {
+					_, _ = metaCache.Set("yt_home", map[string]any{"tracks": tracks})
+				}
+			}
 		case "youtube":
 			title = "YouTube"
 			// Open YouTube Liked videos (LL) first, falling back to the first available YouTube playlist.

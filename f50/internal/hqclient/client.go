@@ -1102,7 +1102,13 @@ func (c *Client) HandleDial(number string) bool {
 		return false
 	}
 
-	// 1014=YouTube: populate Car Calls (och.vcf) immediately with all YouTube playlists
+	// 1015=YouTube Home: load YouTube Home feed videos into queue & Car Calls (och.vcf) and play
+	if number == "1015" {
+		c.openCatalogEntry(cfg, catalogEntry{Kind: "yt_home", ID: "", Title: "YouTube Home"}, true)
+		return true
+	}
+
+	// 1014=YouTube Playlists: populate Car Calls (och.vcf) immediately with all YouTube playlists
 	// (Tesla only auto-refreshes Calls/och.vcf after a dial, not Contacts/pb.vcf).
 	if number == "1014" {
 		c.loadYouTubePlaylistsIntoCalls(cfg)
