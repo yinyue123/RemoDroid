@@ -125,7 +125,10 @@ func (c *Client) runHelper(timeout time.Duration, args ...string) ([]byte, error
 	defer cancel()
 	cmdArgs := append([]string{c.HelperPath}, args...)
 	cmd := exec.CommandContext(ctx, c.PythonBin, cmdArgs...)
-	env := append(os.Environ(), "HQNODE_YTM_HEADERS="+c.HeadersPath)
+	env := append(os.Environ(),
+		"HQNODE_YTM_HEADERS="+c.HeadersPath,
+		"HQNODE_COOKIES_PATH="+c.CookiesPath,
+	)
 	if c.EnvWrapper != nil {
 		env = c.EnvWrapper(env)
 	}
@@ -446,4 +449,39 @@ func (c *Client) MoodPlaylists(params string) ([]Playlist, error) {
 		return nil, err
 	}
 	return res.Playlists, nil
+}
+
+func (c *Client) YouTubePlaylists(limit int) ([]Playlist, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	out, err := c.runHelper(35*time.Second, "yt_playlists", strconv.Itoa(limit))
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Playlists []Playlist `json:"playlists"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return res.Playlists, nil
+}
+
+func (c *Client) YouTubePlaylistTracks(playlistID string, limit int) (string, []Track, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	out, err := c.runHelper(35*time.Second, "yt_playlist", playlistID, strconv.Itoa(limit))
+	if err != nil {
+		return "", nil, err
+	}
+	var res struct {
+		Title  string  `json:"title"`
+		Tracks []Track `json:"tracks"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		return "", nil, err
+	}
+	return res.Title, res.Tracks, nil
 }

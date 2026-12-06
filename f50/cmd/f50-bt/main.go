@@ -83,7 +83,7 @@ func main() {
 				}
 			default:
 				if !hqCli.HandleDial(number) {
-					setNotice(fmt.Sprintf("Dialed %s (1001=Cellular, 1002=Hotspot, 2xxx-4xxx=Library, 5xxx=Track)", number))
+					setNotice(fmt.Sprintf("Dialed %s (1001=Cellular, 1002=Hotspot, 1011-1014=Modes, 2xxx-4xxx/6xxx=Catalog, 5xxx=Track)", number))
 				}
 			}
 		},

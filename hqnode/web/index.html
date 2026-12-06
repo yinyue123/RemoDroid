@@ -324,6 +324,7 @@
   <section id="tab-playlists" style="display:none;">
     <div class="subtabs">
       <button class="subtab" data-lib="playlists">Playlists</button>
+      <button class="subtab" data-lib="youtube">YouTube</button>
       <button class="subtab" data-lib="songs">Songs</button>
       <button class="subtab" data-lib="albums">Albums</button>
       <button class="subtab" data-lib="artists">Artists</button>
@@ -993,7 +994,7 @@ function renderArtistsGrid(grid, artists) {
   });
 }
 
-function renderPlaylistsGrid(grid, playlists) {
+function renderPlaylistsGrid(grid, playlists, isYouTube) {
   grid.innerHTML = '';
   if (!playlists.length) {
     grid.innerHTML = '<div class="muted">No playlists found.</div>';
@@ -1004,8 +1005,13 @@ function renderPlaylistsGrid(grid, playlists) {
     card.className = 'pl-card';
     card.innerHTML = `<img src="${p.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
     card.querySelector('.title').textContent = p.title;
-    card.querySelector('.cnt').textContent = p.count ? (p.count + ' tracks') : 'Playlist';
-    card.onclick = () => openPlaylist(p.id, p.title);
+    if (isYouTube) {
+      card.querySelector('.cnt').textContent = p.count || 'YouTube Playlist';
+      card.onclick = () => openYouTubePlaylist(p.id, p.title);
+    } else {
+      card.querySelector('.cnt').textContent = p.count ? (p.count + ' tracks') : 'Playlist';
+      card.onclick = () => openPlaylist(p.id, p.title);
+    }
     grid.appendChild(card);
   });
 }
@@ -1049,8 +1055,10 @@ function renderLibraryTabData(tab, data) {
     renderAlbumGrid($('pl-grid'), data.albums || []);
   } else if (tab === 'artists') {
     renderArtistsGrid($('pl-grid'), data.artists || []);
+  } else if (tab === 'youtube') {
+    renderPlaylistsGrid($('pl-grid'), data.playlists || [], true);
   } else {
-    renderPlaylistsGrid($('pl-grid'), data.playlists || []);
+    renderPlaylistsGrid($('pl-grid'), data.playlists || [], false);
   }
 }
 
@@ -1074,6 +1082,7 @@ async function loadLibrary(kind) {
     artists:   { header: 'Your Subscribed & Library Artists', url: '/api/library/artists',         cacheKey: 'lib:artists' },
     songs:     { header: 'Your Library Songs',                url: '/api/library/songs',           cacheKey: 'lib:songs' },
     playlists: { header: 'Your Library Playlists',            url: '/api/library/playlists',       cacheKey: 'lib:playlists' },
+    youtube:   { header: 'Your YouTube Playlists',            url: '/api/youtube/playlists',       cacheKey: 'lib:youtube' },
   }[tab] || { header: 'Library', url: '/api/library/all', cacheKey: 'lib:all' };
 
   $('pl-header').textContent = meta.header;
@@ -1228,6 +1237,29 @@ async function openPlaylist(id, title) {
   );
 }
 
+async function openYouTubePlaylist(id, title) {
+  const gen = ++libLoadGen;
+  currentLibDetail = { type: 'yt_playlist', id, title };
+  saveViewState({ tab: 'playlists', lib: currentLibTab, detailType: 'yt_playlist', detailId: id, detailTitle: title });
+  showNotice('');
+  await fetchCachedThenFresh(
+    '/api/youtube/playlist?id=' + encodeURIComponent(id),
+    'yt_playlist:' + id,
+    () => gen === libLoadGen,
+    data => renderPlaylistDetail(title, data),
+    () => {
+      $('pl-header').textContent = title || 'YouTube Playlist';
+      $('pl-grid').style.display = 'none';
+      $('artist-albums-wrap').style.display = 'none';
+      $('pl-tracks').style.display = 'flex';
+      $('pl-back').style.display = 'inline-block';
+      $('pl-play-all').style.display = 'none';
+      $('pl-tracks').innerHTML = '<div class="muted">Loading YouTube playlist...</div>';
+    },
+    $('pl-refresh')
+  );
+}
+
 document.querySelectorAll('.subtab').forEach(btn => {
   btn.onclick = () => {
     // Clicking the already-active filter pill toggles back to unified 'all' Library view (just like YouTube Music)
@@ -1241,6 +1273,7 @@ $('pl-refresh').onclick = () => {
     if (currentLibDetail.type === 'album') return openAlbum(currentLibDetail.id, currentLibDetail.title);
     if (currentLibDetail.type === 'artist') return openArtist(currentLibDetail.id, currentLibDetail.title);
     if (currentLibDetail.type === 'playlist') return openPlaylist(currentLibDetail.id, currentLibDetail.title);
+    if (currentLibDetail.type === 'yt_playlist') return openYouTubePlaylist(currentLibDetail.id, currentLibDetail.title);
   }
   loadLibrary(currentLibTab);
 };

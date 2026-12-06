@@ -500,9 +500,71 @@ func main() {
 		})
 	}))
 
-	// Aggregated catalog for F50 Bluetooth PBAP Contacts (mode=library|home|explore)
+	mux.HandleFunc("/api/youtube/playlists", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		serveCached(w, r, "yt_playlists", 400, func() (any, error) {
+			pls, err := ytmClient.YouTubePlaylists(limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"playlists": pls}, nil
+		})
+	}))
+
+	mux.HandleFunc("/api/youtube/playlist", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		pid := strings.TrimSpace(r.URL.Query().Get("id"))
+		if pid == "" {
+			writeJSON(w, 400, map[string]string{"error": "missing playlist id or url"})
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		serveCached(w, r, "yt_playlist:"+pid, 500, func() (any, error) {
+			title, tracks, err := ytmClient.YouTubePlaylistTracks(pid, limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"id": pid, "title": title, "tracks": tracks}, nil
+		})
+	}))
+
+	// Aggregated catalog for F50 Bluetooth PBAP Contacts (mode=library|home|explore|youtube)
 	mux.HandleFunc("/api/device/catalog", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
+		if mode == "youtube" {
+			var pls []ytm.Playlist
+			if raw, ok := metaCache.Get("yt_playlists"); ok {
+				var cached struct {
+					Playlists []ytm.Playlist `json:"playlists"`
+				}
+				if json.Unmarshal(raw, &cached) == nil && len(cached.Playlists) > 0 {
+					pls = cached.Playlists
+					go func() {
+						if fresh, e := ytmClient.YouTubePlaylists(50); e == nil && len(fresh) > 0 {
+							_, _ = metaCache.Set("yt_playlists", map[string]any{"playlists": fresh})
+						}
+					}()
+				}
+			}
+			if len(pls) == 0 {
+				var err error
+				pls, err = ytmClient.YouTubePlaylists(50)
+				if err != nil {
+					log.Printf("hqnode: /api/device/catalog?mode=youtube failed: %v", err)
+					writeJSON(w, 502, map[string]string{"error": "youtube playlists unavailable"})
+					return
+				}
+				if len(pls) > 0 {
+					_, _ = metaCache.Set("yt_playlists", map[string]any{"playlists": pls})
+				}
+			}
+			writeJSON(w, 200, map[string]any{
+				"playlists":     pls,
+				"albums":        []ytm.Album{},
+				"artists":       []ytm.Artist{},
+				"playlist_kind": "yt_playlist",
+			})
+			return
+		}
 		if mode == "home" || mode == "explore" {
 			var sections []ytm.ShelfSection
 			if mode == "home" {
@@ -567,25 +629,48 @@ func main() {
 			pls     []ytm.Playlist
 			albums  []ytm.Album
 			artists []ytm.Artist
+			ytPls   []ytm.Playlist
 			errP    error
 			errA    error
 			errAr   error
 			wg      sync.WaitGroup
 		)
-		wg.Add(3)
+		wg.Add(4)
 		go func() { defer wg.Done(); pls, errP = ytmClient.LibraryPlaylists(40) }()
 		go func() { defer wg.Done(); albums, errA = ytmClient.LibraryAlbums(40) }()
 		go func() { defer wg.Done(); artists, errAr = ytmClient.LibraryArtists(40) }()
+		go func() {
+			defer wg.Done()
+			if raw, ok := metaCache.Get("yt_playlists"); ok {
+				var cached struct {
+					Playlists []ytm.Playlist `json:"playlists"`
+				}
+				if json.Unmarshal(raw, &cached) == nil && len(cached.Playlists) > 0 {
+					ytPls = cached.Playlists
+					go func() {
+						if fresh, e := ytmClient.YouTubePlaylists(50); e == nil && len(fresh) > 0 {
+							_, _ = metaCache.Set("yt_playlists", map[string]any{"playlists": fresh})
+						}
+					}()
+					return
+				}
+			}
+			if fresh, e := ytmClient.YouTubePlaylists(50); e == nil && len(fresh) > 0 {
+				ytPls = fresh
+				_, _ = metaCache.Set("yt_playlists", map[string]any{"playlists": fresh})
+			}
+		}()
 		wg.Wait()
-		if errP != nil && errA != nil && errAr != nil {
+		if errP != nil && errA != nil && errAr != nil && len(ytPls) == 0 {
 			log.Printf("hqnode: /api/device/catalog failed: playlists=%v albums=%v artists=%v", errP, errA, errAr)
 			writeJSON(w, 502, map[string]string{"error": "youtube music catalog unavailable"})
 			return
 		}
 		writeJSON(w, 200, map[string]any{
-			"playlists": pls,
-			"albums":    albums,
-			"artists":   artists,
+			"playlists":    pls,
+			"albums":       albums,
+			"artists":      artists,
+			"yt_playlists": ytPls,
 		})
 	}))
 
@@ -632,6 +717,25 @@ func main() {
 		switch req.Kind {
 		case "playlist":
 			title, tracks, err = ytmClient.PlaylistTracks(req.ID, 60)
+		case "yt_playlist":
+			title, tracks, err = ytmClient.YouTubePlaylistTracks(req.ID, 60)
+		case "youtube":
+			title = "YouTube"
+			// Open YouTube Liked videos (LL) first, falling back to the first available YouTube playlist.
+			title, tracks, err = ytmClient.YouTubePlaylistTracks("LL", 60)
+			if err != nil || len(tracks) == 0 {
+				if pls, pe := ytmClient.YouTubePlaylists(10); pe == nil {
+					for _, p := range pls {
+						if p.ID == "" || p.ID == "LL" {
+							continue
+						}
+						if t, tr, te := ytmClient.YouTubePlaylistTracks(p.ID, 60); te == nil && len(tr) > 0 {
+							title, tracks, err = t, tr, nil
+							break
+						}
+					}
+				}
+			}
 		case "album":
 			title, tracks, err = ytmClient.AlbumTracks(req.ID)
 		case "artist":

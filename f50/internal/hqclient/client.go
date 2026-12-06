@@ -620,13 +620,97 @@ func (c *Client) OnBluetoothConnected(mac string) {
 	cfg := c.cfg
 	wsReady := c.connected && cfg.ServerURL != ""
 	playing := c.playStatus == "playing"
+	localTrackID := c.trackID
+	localPos := c.basePos
 	c.mu.Unlock()
 	if !wsReady || !c.ep.Status().Connected || playing || c.ep.Status().Streaming {
 		return
 	}
 
-	log.Printf("hqclient: bluetooth connected (%s) while idle — auto-playing Home recommendations", mac)
+	// First try to resume HQNode's previous queue, track, and playback position.
+	if c.resumePreviousQueue(cfg, mac, localTrackID, localPos) {
+		return
+	}
+
+	log.Printf("hqclient: bluetooth connected (%s) with empty queue — auto-playing Home recommendations", mac)
 	c.openCatalogEntry(cfg, catalogEntry{Kind: "home", ID: "", Title: "Home"}, false)
+}
+
+func (c *Client) resumePreviousQueue(cfg Config, mac, localTrackID string, localPos int) bool {
+	endpoint := strings.TrimRight(cfg.ServerURL, "/") + "/api/state"
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return false
+	}
+	if cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	}
+	hc := &http.Client{Timeout: 10 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		log.Printf("hqclient: resumePreviousQueue /api/state failed: %v", err)
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return false
+	}
+	var st struct {
+		Queue []struct {
+			ID     string `json:"id"`
+			Title  string `json:"title"`
+			Artist string `json:"artist"`
+		} `json:"queue"`
+		Index    int `json:"index"`
+		Position int `json:"position"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil || len(st.Queue) == 0 {
+		return false
+	}
+
+	idx := st.Index
+	if idx < 0 || idx >= len(st.Queue) {
+		idx = 0
+	}
+	pos := st.Position
+	if pos < 0 {
+		pos = 0
+	}
+	if localTrackID != "" && localTrackID == st.Queue[idx].ID && localPos > pos {
+		pos = localPos
+	}
+
+	// Restore previous queue into Car Calls (och.vcf) as well.
+	var callItems []phone.Contact
+	for i, t := range st.Queue {
+		if i >= 99 {
+			break
+		}
+		label := fmt.Sprintf("%02d %s", i+1, t.Title)
+		if t.Artist != "" {
+			label += " - " + t.Artist
+		}
+		callItems = append(callItems, phone.Contact{
+			Name:   label,
+			Number: fmt.Sprintf("%d", 5001+i),
+		})
+	}
+	c.mu.Lock()
+	c.callCount = len(callItems)
+	c.mu.Unlock()
+	c.saveCachedCalls(callItems)
+	if c.pbap != nil {
+		c.pbap.SetRecentCalls(callItems)
+	}
+
+	log.Printf("hqclient: bluetooth connected (%s) — resuming previous queue (%d tracks, index=%d %q, pos=%ds)",
+		mac, len(st.Queue), idx, st.Queue[idx].Title, pos)
+	_ = c.postJSON(cfg, "/api/player/target", map[string]any{"target": cfg.DeviceID}, nil)
+	if err := c.postJSON(cfg, "/api/player/play", map[string]any{"index": idx, "position": pos}, nil); err != nil {
+		log.Printf("hqclient: resumePreviousQueue /api/player/play failed: %v", err)
+		return false
+	}
+	return true
 }
 
 // OnBluetoothDisconnected stops active playback when car Bluetooth drops.
@@ -683,7 +767,7 @@ func (c *Client) SyncCatalog() {
 	c.SyncCatalogMode("library")
 }
 
-// SyncCatalogMode switches F50's PBAP Contacts to the requested mode ("home", "explore", or "library").
+// SyncCatalogMode switches F50's PBAP Contacts to the requested mode ("home", "explore", "library", or "youtube").
 func (c *Client) SyncCatalogMode(mode string) {
 	if c.pbap == nil {
 		return
@@ -730,16 +814,24 @@ func (c *Client) syncCatalogOnce(mode string) bool {
 	}
 
 	var data struct {
-		Playlists []catalogPlaylistItem `json:"playlists"`
-		Albums    []catalogAlbumItem    `json:"albums"`
-		Artists   []catalogArtistItem   `json:"artists"`
+		Playlists    []catalogPlaylistItem `json:"playlists"`
+		Albums       []catalogAlbumItem    `json:"albums"`
+		Artists      []catalogArtistItem   `json:"artists"`
+		YTPlaylists  []catalogPlaylistItem `json:"yt_playlists"`
+		PlaylistKind string                `json:"playlist_kind"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 		log.Printf("hqclient: SyncCatalog decode error: %v", err)
 		return false
 	}
 
-	newMap, contacts := buildStableCatalog(data.Playlists, data.Albums, data.Artists, c.snapshotCatalog())
+	ytPls := data.YTPlaylists
+	pls := data.Playlists
+	if data.PlaylistKind == "yt_playlist" || mode == "youtube" {
+		ytPls = append(ytPls, pls...)
+		pls = nil
+	}
+	newMap, contacts := buildStableCatalogFull(pls, data.Albums, data.Artists, ytPls, c.snapshotCatalog())
 
 	if len(contacts) == 0 {
 		log.Printf("hqclient: SyncCatalog returned 0 items; keeping existing PBAP contacts")
@@ -751,9 +843,71 @@ func (c *Client) syncCatalogOnce(mode string) bool {
 	c.mu.Unlock()
 	c.saveCachedCatalog(newMap, contacts)
 	c.pbap.SetContacts(contacts)
-	log.Printf("hqclient: synced catalog to PBAP Contacts (playlists=%d albums=%d artists=%d, total_map=%d)",
-		len(data.Playlists), len(data.Albums), len(data.Artists), len(newMap))
+	log.Printf("hqclient: synced catalog to PBAP Contacts (playlists=%d albums=%d artists=%d yt_playlists=%d, total_map=%d)",
+		len(pls), len(data.Albums), len(data.Artists), len(ytPls), len(newMap))
 	return true
+}
+
+// loadYouTubePlaylistsIntoCalls fetches the user's YouTube playlists from HQNode,
+// registers their 6xxxxxx numbers in c.catalog, and populates Car Calls (och.vcf)
+// so Tesla immediately displays all YouTube playlists after dialing D YouTube (1014).
+func (c *Client) loadYouTubePlaylistsIntoCalls(cfg Config) {
+	endpoint := strings.TrimRight(cfg.ServerURL, "/") + "/api/device/catalog?mode=youtube"
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return
+	}
+	if cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	}
+	hc := &http.Client{Timeout: 25 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		log.Printf("hqclient: loadYouTubePlaylistsIntoCalls request failed: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		log.Printf("hqclient: loadYouTubePlaylistsIntoCalls HTTP %d", resp.StatusCode)
+		return
+	}
+	var data struct {
+		Playlists []catalogPlaylistItem `json:"playlists"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		log.Printf("hqclient: loadYouTubePlaylistsIntoCalls decode error: %v", err)
+		return
+	}
+	newMap, ytContacts := buildStableCatalogFull(nil, nil, nil, data.Playlists, c.snapshotCatalog())
+	if len(ytContacts) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.catalog = newMap
+	c.mu.Unlock()
+
+	callItems := make([]phone.Contact, 0, len(ytContacts))
+	for i, ct := range ytContacts {
+		if i >= 99 {
+			break
+		}
+		title := strings.TrimPrefix(ct.Name, "Y ")
+		callItems = append(callItems, phone.Contact{
+			Name:   fmt.Sprintf("%02d %s", i+1, title),
+			Number: ct.Number,
+		})
+	}
+	c.mu.Lock()
+	c.callCount = len(callItems)
+	c.mu.Unlock()
+	c.saveCachedCalls(callItems)
+	if c.pbap != nil {
+		c.pbap.SetRecentCalls(callItems)
+	}
+	if c.onNotify != nil {
+		c.onNotify(fmt.Sprintf("Loaded %d YouTube playlists into Car Calls", len(callItems)))
+	}
+	log.Printf("hqclient: loaded %d YouTube playlists into Car Calls (och.vcf)", len(callItems))
 }
 
 type catalogPlaylistItem struct {
@@ -797,6 +951,8 @@ func stableCatalogNumber(kind, canonID string, used map[string]bool) string {
 		prefix = "3"
 	case "artist":
 		prefix = "4"
+	case "yt_playlist":
+		prefix = "6"
 	}
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(kind))
@@ -813,14 +969,24 @@ func stableCatalogNumber(kind, canonID string, used map[string]bool) string {
 	return fmt.Sprintf("%s%06d", prefix, slot)
 }
 
-// buildStableCatalog assigns deterministic 7-digit phone numbers (2xxxxxx/3xxxxxx/4xxxxxx)
-// derived from each item's canonical YouTube Music ID so that PBAP contact numbers never shift
-// when YouTube Music changes list order or adds/removes items. Existing lookup mappings in prev
+// buildStableCatalog assigns deterministic 7-digit phone numbers (2xxxxxx/3xxxxxx/4xxxxxx/6xxxxxx)
+// derived from each item's canonical YouTube/YouTube Music ID so that PBAP contact numbers never shift
+// when the server changes list order or adds/removes items. Existing lookup mappings in prev
 // are preserved for items temporarily absent from the latest catalog response.
 func buildStableCatalog(
 	playlists []catalogPlaylistItem,
 	albums []catalogAlbumItem,
 	artists []catalogArtistItem,
+	prev map[string]catalogEntry,
+) (map[string]catalogEntry, []phone.Contact) {
+	return buildStableCatalogFull(playlists, albums, artists, nil, prev)
+}
+
+func buildStableCatalogFull(
+	playlists []catalogPlaylistItem,
+	albums []catalogAlbumItem,
+	artists []catalogArtistItem,
+	ytPlaylists []catalogPlaylistItem,
 	prev map[string]catalogEntry,
 ) (map[string]catalogEntry, []phone.Contact) {
 	type item struct {
@@ -871,9 +1037,15 @@ func buildStableCatalog(
 		rawAr[i] = struct{ id, title string }{id: ar.ID, title: ar.Name}
 	}
 
+	rawYT := make([]struct{ id, title string }, len(ytPlaylists))
+	for i, p := range ytPlaylists {
+		rawYT[i] = struct{ id, title string }{id: p.ID, title: p.Title}
+	}
+
 	addItems("playlist", "P ", rawPl)
 	addItems("album", "M ", rawAl)
 	addItems("artist", "S ", rawAr)
+	addItems("yt_playlist", "Y ", rawYT)
 
 	// Assign numbers in canonical (kind, canonID) order so even hash-collision probing is order-independent.
 	order := make([]int, len(items))
@@ -930,6 +1102,13 @@ func (c *Client) HandleDial(number string) bool {
 		return false
 	}
 
+	// 1014=YouTube: populate Car Calls (och.vcf) immediately with all YouTube playlists
+	// (Tesla only auto-refreshes Calls/och.vcf after a dial, not Contacts/pb.vcf).
+	if number == "1014" {
+		c.loadYouTubePlaylistsIntoCalls(cfg)
+		return true
+	}
+
 	// 1011=Home, 1012=Explore, 1013=Library: quick mode switch at top of Contacts
 	if mode, ok := map[string]string{
 		"1011": "home",
@@ -941,7 +1120,7 @@ func (c *Client) HandleDial(number string) bool {
 		go c.SyncCatalogMode(mode)
 	}
 
-	// 1011-1013 / 2xxxxxx-4xxxxxx: Open home/explore/library/playlist/album/artist -> start playing & populate Calls (och.vcf)
+	// 1011-1014 / 2xxxxxx-4xxxxxx,6xxxxxx: Open home/explore/library/youtube/playlist/album/artist -> start playing & populate Calls (och.vcf)
 	if isCatalog {
 		c.openCatalogEntry(cfg, entry, true)
 		return true

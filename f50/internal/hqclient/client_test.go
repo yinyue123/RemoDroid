@@ -61,3 +61,27 @@ func TestBuildStableCatalogOrderIndependent(t *testing.T) {
 		t.Fatalf("temporarily absent artist Taylor Swift lost mapping: %+v", got)
 	}
 }
+
+func TestBuildStableCatalogYouTubePlaylists(t *testing.T) {
+	ytPlaylists := []catalogPlaylistItem{
+		{ID: "LL", Title: "Liked videos"},
+		{ID: "WL", Title: "Watch later"},
+		{ID: "PLabc123", Title: "DK8s网站搭建"},
+	}
+	m, contacts := buildStableCatalogFull(nil, nil, nil, ytPlaylists, nil)
+	if len(contacts) != 3 {
+		t.Fatalf("expected 3 contacts, got %d", len(contacts))
+	}
+	if contacts[0].Name != "Y Liked videos" || contacts[1].Name != "Y Watch later" {
+		t.Fatalf("unexpected contact labels: %+v", contacts)
+	}
+	for _, c := range contacts {
+		if !strings.HasPrefix(c.Number, "6") || len(c.Number) != 7 {
+			t.Fatalf("expected 7-digit 6xxxxxx number for yt_playlist, got %q", c.Number)
+		}
+		entry, ok := m[c.Number]
+		if !ok || entry.Kind != "yt_playlist" {
+			t.Fatalf("expected yt_playlist entry for %s, got %+v", c.Number, entry)
+		}
+	}
+}

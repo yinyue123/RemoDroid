@@ -67,6 +67,7 @@ type persistedState struct {
 	Volume          int         `json:"volume"`
 	Queue           []ytm.Track `json:"queue,omitempty"`
 	Index           int         `json:"index"`
+	Position        int         `json:"position"`
 }
 
 type Hub struct {
@@ -80,6 +81,7 @@ type Hub struct {
 	index           int
 	status          string
 	position        int
+	lastSavedPos    int
 	volume          int
 
 	devices    map[string]*deviceConn
@@ -128,8 +130,12 @@ func (h *Hub) loadState() {
 		} else {
 			h.index = 0
 		}
+		if ps.Position > 0 {
+			h.position = ps.Position
+			h.lastSavedPos = ps.Position
+		}
 	}
-	log.Printf("hub: restored state (preferred_target=%s, volume=%d, queue=%d)", h.preferredTarget, h.volume, len(h.queue))
+	log.Printf("hub: restored state (preferred_target=%s, volume=%d, queue=%d, index=%d, pos=%ds)", h.preferredTarget, h.volume, len(h.queue), h.index, h.position)
 }
 
 func (h *Hub) saveStateLocked() {
@@ -141,7 +147,9 @@ func (h *Hub) saveStateLocked() {
 		Volume:          h.volume,
 		Queue:           h.queue,
 		Index:           h.index,
+		Position:        h.position,
 	}
+	h.lastSavedPos = h.position
 	b, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
 		return
@@ -305,8 +313,19 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		dc.info.A2DPReady = msg.A2DPReady
 		dc.info.NetMode = msg.NetMode
 		if h.target == devID {
+			prevStatus := h.status
 			h.status = dc.info.Status
-			h.position = dc.info.Position
+			// Preserve saved playback position when a freshly-booted idle device reports track_id="" and position=0.
+			if msg.TrackID != "" || msg.Position > 0 {
+				h.position = dc.info.Position
+				diff := h.position - h.lastSavedPos
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff >= 5 || (prevStatus != "paused" && h.status == "paused") {
+					h.saveStateLocked()
+				}
+			}
 			if msg.Volume > 0 {
 				h.volume = msg.Volume
 			}

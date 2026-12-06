@@ -4,10 +4,15 @@ Lightweight YouTube Music bridge for hqnode using ytmusicapi.
 Supports both unauthenticated search and authenticated library access (Liked Songs, Playlists)
 using a single uploaded Netscape cookies.txt or raw Cookie header string.
 """
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import time
+
+import requests
 
 try:
     from ytmusicapi import YTMusic
@@ -197,6 +202,453 @@ def load_ytm(headers_path):
     return YTMusic()
 
 
+def _parse_cookie_dict(cookie_str):
+    out = {}
+    for part in (cookie_str or "").split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip()
+        if k:
+            out[k] = v.strip()
+    return out
+
+
+def _load_yt_auth(headers_path):
+    if not headers_path or not os.path.exists(headers_path):
+        raise RuntimeError("Cookies not configured. Please upload YouTube cookies in Settings first.")
+    with open(headers_path, "r", encoding="utf-8") as f:
+        hdrs = json.load(f)
+    cookie_header = hdrs.get("cookie") or hdrs.get("Cookie") or ""
+    if not cookie_header:
+        raise RuntimeError("Cookies not configured.")
+    ua = hdrs.get("user-agent") or hdrs.get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+    authuser = str(hdrs.get("x-goog-authuser") or hdrs.get("X-Goog-AuthUser") or "0")
+    return cookie_header, ua, authuser
+
+
+def _build_yt_sapisidhash(cookie_str, origin="https://www.youtube.com"):
+    cookies = _parse_cookie_dict(cookie_str)
+    ts = str(int(time.time()))
+    parts = []
+    sapisid = cookies.get("SAPISID") or cookies.get("__Secure-3PAPISID")
+    if sapisid:
+        digest = hashlib.sha1(f"{ts} {sapisid} {origin}".encode("utf-8")).hexdigest()
+        parts.append(f"SAPISIDHASH {ts}_{digest}")
+    p1 = cookies.get("__Secure-1PAPISID")
+    if p1:
+        d1 = hashlib.sha1(f"{ts} {p1} {origin}".encode("utf-8")).hexdigest()
+        parts.append(f"SAPISID1PHASH {ts}_{d1}")
+    p3 = cookies.get("__Secure-3PAPISID")
+    if p3:
+        d3 = hashlib.sha1(f"{ts} {p3} {origin}".encode("utf-8")).hexdigest()
+        parts.append(f"SAPISID3PHASH {ts}_{d3}")
+    return " ".join(parts)
+
+
+def _yt_innertube_browse(headers_path, browse_id=None, continuation=None):
+    cookie_header, ua, authuser = _load_yt_auth(headers_path)
+    origin = "https://www.youtube.com"
+    headers = {
+        "User-Agent": ua,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Content-Type": "application/json",
+        "Origin": origin,
+        "Referer": origin + "/",
+        "X-Origin": origin,
+        "X-Goog-AuthUser": authuser,
+        "X-YouTube-Client-Name": "1",
+        "X-YouTube-Client-Version": "2.20250101.00.00",
+        "Cookie": cookie_header,
+    }
+    auth = _build_yt_sapisidhash(cookie_header, origin)
+    if auth:
+        headers["Authorization"] = auth
+    body = {
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00",
+                "hl": "en",
+                "gl": "US",
+            }
+        }
+    }
+    if continuation:
+        body["continuation"] = continuation
+    else:
+        body["browseId"] = browse_id
+    resp = requests.post(
+        "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+        headers=headers,
+        json=body,
+        timeout=20,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _yt_fetch_initial_data(headers_path, page_url):
+    cookie_header, ua, _ = _load_yt_auth(headers_path)
+    resp = requests.get(
+        page_url,
+        headers={
+            "User-Agent": ua,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Cookie": cookie_header,
+        },
+        timeout=20,
+    )
+    resp.raise_for_status()
+    html = resp.text
+    for marker in ("var ytInitialData = ", 'window["ytInitialData"] = ', "ytInitialData = "):
+        idx = html.find(marker)
+        if idx < 0:
+            continue
+        start = html.find("{", idx + len(marker))
+        if start < 0:
+            continue
+        decoder = json.JSONDecoder()
+        try:
+            obj, _ = decoder.raw_decode(html, start)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            continue
+    return {}
+
+
+def _yt_text(obj):
+    if not obj:
+        return ""
+    if isinstance(obj, str):
+        return obj.strip()
+    if isinstance(obj, dict):
+        if isinstance(obj.get("simpleText"), str):
+            return obj["simpleText"].strip()
+        if isinstance(obj.get("content"), str):
+            return obj["content"].strip()
+        runs = obj.get("runs")
+        if isinstance(runs, list):
+            return "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict)).strip()
+    return ""
+
+
+def _yt_thumb(obj):
+    if not isinstance(obj, dict):
+        return ""
+    # Classic thumbnail.thumbnails
+    t = obj.get("thumbnail")
+    if isinstance(t, dict) and isinstance(t.get("thumbnails"), list) and t["thumbnails"]:
+        return t["thumbnails"][-1].get("url", "")
+    if isinstance(obj.get("thumbnails"), list) and obj["thumbnails"]:
+        first = obj["thumbnails"][0]
+        if isinstance(first, dict) and isinstance(first.get("thumbnails"), list) and first["thumbnails"]:
+            return first["thumbnails"][-1].get("url", "")
+        if isinstance(obj["thumbnails"][-1], dict):
+            return obj["thumbnails"][-1].get("url", "")
+    # New lockupViewModel contentImage
+    ci = obj.get("contentImage")
+    if isinstance(ci, dict):
+        stack = [ci]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                srcs = cur.get("sources")
+                if isinstance(srcs, list) and srcs and isinstance(srcs[-1], dict) and srcs[-1].get("url"):
+                    return srcs[-1]["url"]
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur, list):
+                for v in cur:
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+    return ""
+
+
+def _find_first_key(obj, target_key):
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if target_key in cur:
+                return cur[target_key]
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for v in reversed(cur):
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+    return None
+
+
+def _extract_yt_playlists_from_json(data, limit=50):
+    pls = []
+    seen = set()
+
+    def add_pl(pid, title, count="", thumb=""):
+        if not pid:
+            return
+        if pid.startswith("VL") and len(pid) > 2:
+            pid = pid[2:]
+        if pid in seen:
+            return
+        seen.add(pid)
+        pls.append({
+            "id": pid,
+            "title": title or pid,
+            "count": str(count or ""),
+            "thumbnail": thumb or "",
+        })
+
+    def walk(node):
+        if len(pls) >= limit:
+            return
+        if isinstance(node, list):
+            for x in node:
+                walk(x)
+            return
+        if not isinstance(node, dict):
+            return
+
+        # New YouTube Web playlist card (lockupViewModel)
+        if "lockupViewModel" in node and isinstance(node["lockupViewModel"], dict):
+            vm = node["lockupViewModel"]
+            ctype = vm.get("contentType") or ""
+            cid = vm.get("contentId") or ""
+            is_pl = (
+                ctype == "LOCKUP_CONTENT_TYPE_PLAYLIST"
+                or cid in ("LL", "WL")
+                or cid.startswith(("PL", "OLAK", "RD", "FL"))
+            )
+            pid = cid
+            if not is_pl:
+                we = _find_first_key(vm, "watchEndpoint")
+                if isinstance(we, dict) and we.get("playlistId"):
+                    pid = we["playlistId"]
+                    is_pl = True
+                else:
+                    be = _find_first_key(vm, "browseEndpoint")
+                    if isinstance(be, dict) and isinstance(be.get("browseId"), str) and be["browseId"].startswith("VL"):
+                        pid = be["browseId"][2:]
+                        is_pl = True
+            if is_pl and pid:
+                meta = (vm.get("metadata") or {}).get("lockupMetadataViewModel") or {}
+                title = _yt_text(meta.get("title"))
+                badge = _find_first_key(vm.get("contentImage") or {}, "thumbnailBadgeViewModel")
+                count = _yt_text(badge.get("text")) if isinstance(badge, dict) else ""
+                add_pl(pid, title, count, _yt_thumb(vm))
+            return
+
+        # Classic YouTube Web playlist renderers
+        for key in ("gridPlaylistRenderer", "playlistRenderer", "compactPlaylistRenderer"):
+            if key in node and isinstance(node[key], dict):
+                pr = node[key]
+                pid = pr.get("playlistId") or ""
+                title = _yt_text(pr.get("title"))
+                count = _yt_text(pr.get("videoCountText")) or str(pr.get("videoCount") or "")
+                add_pl(pid, title, count, _yt_thumb(pr))
+                return
+
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                walk(v)
+
+    walk(data)
+    return pls
+
+
+def _extract_continuation_token(data):
+    cir = _find_first_key(data, "continuationItemRenderer")
+    if isinstance(cir, dict):
+        cmd = _find_first_key(cir, "continuationCommand")
+        if isinstance(cmd, dict) and cmd.get("token"):
+            return cmd["token"]
+    return None
+
+
+def fetch_youtube_playlists(headers_path, limit=50):
+    data = {}
+    try:
+        data = _yt_innertube_browse(headers_path, browse_id="FEplaylist_aggregation")
+    except Exception:
+        data = {}
+
+    pls = _extract_yt_playlists_from_json(data, limit=limit) if data else []
+
+    # Follow up to 2 continuation pages if needed
+    seen = {p["id"] for p in pls}
+    cur_data = data
+    for _ in range(2):
+        if len(pls) >= limit or not cur_data:
+            break
+        tok = _extract_continuation_token(cur_data)
+        if not tok:
+            break
+        try:
+            cur_data = _yt_innertube_browse(headers_path, continuation=tok)
+            more = _extract_yt_playlists_from_json(cur_data, limit=limit - len(pls))
+            if not more:
+                break
+            for p in more:
+                if p["id"] not in seen:
+                    seen.add(p["id"])
+                    pls.append(p)
+        except Exception:
+            break
+
+    # Fallback: parse ytInitialData from https://www.youtube.com/feed/playlists
+    if not pls:
+        html_data = _yt_fetch_initial_data(headers_path, "https://www.youtube.com/feed/playlists")
+        if html_data:
+            pls = _extract_yt_playlists_from_json(html_data, limit=limit)
+
+    return pls[:limit]
+
+
+def _extract_yt_playlist_tracks(data, limit=100):
+    tracks = []
+    seen = set()
+
+    def walk(node):
+        if len(tracks) >= limit:
+            return
+        if isinstance(node, list):
+            for x in node:
+                walk(x)
+            return
+        if not isinstance(node, dict):
+            return
+
+        for key in ("playlistVideoRenderer", "playlistPanelVideoRenderer"):
+            if key in node and isinstance(node[key], dict):
+                vr = node[key]
+                vid = vr.get("videoId")
+                if not vid or vid in seen:
+                    return
+                seen.add(vid)
+                title = _yt_text(vr.get("title")) or vid
+                artist = _yt_text(vr.get("shortBylineText")) or _yt_text(vr.get("longBylineText")) or "YouTube"
+                dur = 0
+                try:
+                    dur = int(vr.get("lengthSeconds") or 0)
+                except (TypeError, ValueError):
+                    dur = 0
+                if not dur:
+                    dur = parse_duration(_yt_text(vr.get("lengthText")))
+                thumb = _yt_thumb(vr) or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                tracks.append({
+                    "id": vid,
+                    "title": title,
+                    "artist": artist,
+                    "album": "",
+                    "duration": int(dur or 0),
+                    "thumbnail": thumb,
+                })
+                return
+
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                walk(v)
+
+    walk(data)
+    return tracks
+
+
+def _extract_yt_playlist_title(data, fallback):
+    if not isinstance(data, dict):
+        return fallback
+    meta = (data.get("metadata") or {}).get("playlistMetadataRenderer") or {}
+    if isinstance(meta.get("title"), str) and meta["title"].strip():
+        return meta["title"].strip()
+    hdr = data.get("header") or {}
+    phr = hdr.get("playlistHeaderRenderer") or {}
+    t = _yt_text(phr.get("title"))
+    if t:
+        return t
+    pgr = hdr.get("pageHeaderRenderer") or {}
+    if isinstance(pgr.get("pageTitle"), str) and pgr["pageTitle"].strip():
+        return pgr["pageTitle"].strip()
+    return fallback
+
+
+def _ytdlp_playlist_tracks(pid, limit=100):
+    cookies_path = os.environ.get("HQNODE_COOKIES_PATH", "")
+    url = f"https://www.youtube.com/playlist?list={pid}"
+    cmd = ["yt-dlp", "--flat-playlist", "--no-warnings", "--dump-json", "--playlist-end", str(limit)]
+    if cookies_path and os.path.exists(cookies_path):
+        cmd.extend(["--cookies", cookies_path])
+    cmd.append(url)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+    if proc.returncode != 0:
+        return []
+    tracks = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except Exception:
+            continue
+        vid = item.get("id")
+        if not vid:
+            continue
+        artist = item.get("uploader") or item.get("channel") or "YouTube"
+        tracks.append({
+            "id": vid,
+            "title": item.get("title") or vid,
+            "artist": artist,
+            "album": "",
+            "duration": int(item.get("duration") or 0),
+            "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        })
+    return tracks
+
+
+def fetch_youtube_playlist_tracks(headers_path, pid, limit=100):
+    m = re.search(r"[?&]list=([A-Za-z0-9_-]+)", pid)
+    if m:
+        pid = m.group(1)
+    browse_id = pid if pid.startswith("VL") else "VL" + pid
+    title = pid
+    tracks = []
+    try:
+        data = _yt_innertube_browse(headers_path, browse_id=browse_id)
+        title = _extract_yt_playlist_title(data, pid)
+        tracks = _extract_yt_playlist_tracks(data, limit=limit)
+        seen = {t["id"] for t in tracks}
+        cur_data = data
+        for _ in range(2):
+            if len(tracks) >= limit or not cur_data:
+                break
+            tok = _extract_continuation_token(cur_data)
+            if not tok:
+                break
+            try:
+                cur_data = _yt_innertube_browse(headers_path, continuation=tok)
+                more = _extract_yt_playlist_tracks(cur_data, limit=limit - len(tracks))
+                if not more:
+                    break
+                for t in more:
+                    if t["id"] not in seen:
+                        seen.add(t["id"])
+                        tracks.append(t)
+            except Exception:
+                break
+    except Exception:
+        tracks = []
+
+    if not tracks:
+        tracks = _ytdlp_playlist_tracks(pid, limit=limit)
+
+    return title, tracks[:limit]
+
+
 def main():
     if len(sys.argv) < 2:
         print(json.dumps({"error": "missing command"}))
@@ -285,21 +737,45 @@ def main():
             print(json.dumps({"playlists": pls}, ensure_ascii=False))
             return
 
+        if cmd == "yt_playlists":
+            limit = int(sys.argv[2]) if len(sys.argv) > 2 else 50
+            pls = fetch_youtube_playlists(headers_path, limit=limit)
+            print(json.dumps({"playlists": pls}, ensure_ascii=False))
+            return
+
+        if cmd == "yt_playlist":
+            pid = sys.argv[2] if len(sys.argv) > 2 else ""
+            limit = int(sys.argv[3]) if len(sys.argv) > 3 else 100
+            title, tracks = fetch_youtube_playlist_tracks(headers_path, pid, limit=limit)
+            print(json.dumps({"id": pid, "title": title, "tracks": tracks}, ensure_ascii=False))
+            return
+
         if cmd == "playlist":
             pid = sys.argv[2] if len(sys.argv) > 2 else ""
             limit = int(sys.argv[3]) if len(sys.argv) > 3 else 100
             m = re.search(r"[?&]list=([A-Za-z0-9_-]+)", pid)
             if m:
                 pid = m.group(1)
+            if pid in ("WL", "LL"):
+                title, tracks = fetch_youtube_playlist_tracks(headers_path, pid, limit=limit)
+                print(json.dumps({"id": pid, "title": title, "tracks": tracks}, ensure_ascii=False))
+                return
             ytm = load_ytm(headers_path)
-            if pid == "LM":
-                res = ytm.get_liked_songs(limit=limit)
-            elif pid.startswith("RD"):
-                res = ytm.get_watch_playlist(playlistId=pid, limit=limit)
-            else:
-                res = ytm.get_playlist(pid, limit=limit)
-            tracks = [t for t in (normalize_track(x) for x in (res.get("tracks") or [])) if t]
-            print(json.dumps({"id": pid, "title": res.get("title") or pid, "tracks": tracks}, ensure_ascii=False))
+            try:
+                if pid == "LM":
+                    res = ytm.get_liked_songs(limit=limit)
+                elif pid.startswith("RD"):
+                    res = ytm.get_watch_playlist(playlistId=pid, limit=limit)
+                else:
+                    res = ytm.get_playlist(pid, limit=limit)
+                tracks = [t for t in (normalize_track(x) for x in (res.get("tracks") or [])) if t]
+                title = res.get("title") or pid
+            except Exception:
+                tracks = []
+                title = pid
+            if not tracks and os.path.exists(headers_path):
+                title, tracks = fetch_youtube_playlist_tracks(headers_path, pid, limit=limit)
+            print(json.dumps({"id": pid, "title": title, "tracks": tracks}, ensure_ascii=False))
             return
 
         if cmd == "radio":
