@@ -156,6 +156,15 @@ func (m *Manager) bootRecoveryCheck() {
 // SwitchToHotspot switches wlan0 from AP to STA to connect to the configured phone hotspot.
 // If it cannot obtain an IP before timeout, it automatically falls back to AP + Cellular.
 func (m *Manager) SwitchToHotspot(reason string) error {
+	return m.SwitchToHotspotWithRetries(reason, 1, 0)
+}
+
+// SwitchToHotspotWithRetries attempts to connect to the configured phone hotspot up to maxAttempts times,
+// waiting retryDelay between failed attempts. Only after all attempts fail does it fall back to F50 Wi-Fi AP + Cellular.
+func (m *Manager) SwitchToHotspotWithRetries(reason string, maxAttempts int, retryDelay time.Duration) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
 	m.cancelPending()
 
 	m.opMu.Lock()
@@ -206,36 +215,49 @@ func (m *Manager) SwitchToHotspot(reason string) error {
 		waitPerBand = 20 * time.Second
 	}
 
-	for _, band := range bands {
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		m.notify(fmt.Sprintf("Connecting to %q on %s...", cfg.SSID, strings.ToUpper(band)))
-		if err := m.applySTAConfig(cfg, band); err != nil {
-			log.Printf("netmode: apply STA (%s) error: %v", band, err)
-			continue
+		if attempt > 1 && retryDelay > 0 {
+			m.notify(fmt.Sprintf("Retrying phone hotspot %q (%d/%d) in %ds...", cfg.SSID, attempt, maxAttempts, int(retryDelay.Seconds())))
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(retryDelay):
+			}
 		}
-		ip, gw, ok := m.waitForWWAN(ctx, waitPerBand)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if ok {
-			m.applyHotspotRoute(gw)
-			m.mu.Lock()
-			m.mode = ModeHotspot
-			m.hotspotIP = ip
-			m.hotspotGW = gw
-			m.activeBand = band
-			m.mu.Unlock()
-			m.notify(fmt.Sprintf("Connected to phone hotspot %q (%s, IP %s)", cfg.SSID, strings.ToUpper(band), ip))
-			return nil
+		for _, band := range bands {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			m.notify(fmt.Sprintf("Connecting to %q on %s (%d/%d)...", cfg.SSID, strings.ToUpper(band), attempt, maxAttempts))
+			if err := m.applySTAConfig(cfg, band); err != nil {
+				log.Printf("netmode: apply STA (%s) error: %v", band, err)
+				continue
+			}
+			ip, gw, ok := m.waitForWWAN(ctx, waitPerBand)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if ok {
+				m.applyHotspotRoute(gw)
+				m.mu.Lock()
+				m.mode = ModeHotspot
+				m.hotspotIP = ip
+				m.hotspotGW = gw
+				m.activeBand = band
+				m.mu.Unlock()
+				m.notify(fmt.Sprintf("Connected to phone hotspot %q (%s, IP %s)", cfg.SSID, strings.ToUpper(band), ip))
+				return nil
+			}
 		}
 	}
 
-	// Failed to connect on all bands -> restore AP + Cellular so user is never locked out.
-	m.notify(fmt.Sprintf("Could not connect to %q; restoring AP & Cellular...", cfg.SSID))
+	// Failed to connect after all attempts -> restore AP + Cellular so user is never locked out.
+	m.notify(fmt.Sprintf("Could not connect to %q after %d attempts; restoring F50 Wi-Fi AP & Cellular...", cfg.SSID, maxAttempts))
 	_ = m.switchToCellularLocked("hotspot timeout fallback")
-	return fmt.Errorf("failed to connect to hotspot %q", cfg.SSID)
+	return fmt.Errorf("failed to connect to hotspot %q after %d attempts", cfg.SSID, maxAttempts)
 }
 
 // SwitchToCellular stops STA mode, restores wlan0 AP (CMCC-ZTE), and routes via cellular (sipa_eth8).

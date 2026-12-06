@@ -196,19 +196,27 @@ func main() {
 			lastAutoAttempt = time.Now()
 			offlineCount = 0
 			reason := "no internet auto-fallback"
+			attempts := 1
+			retryDelay := time.Duration(0)
 			if netSt.Mode == netmode.ModeHotspot {
+				// Phone hotspot dropped: wait and retry up to 5 consecutive times before restoring F50 Wi-Fi AP.
 				reason = "hotspot auto-reconnect"
+				attempts = 5
+				retryDelay = 15 * time.Second
 			}
-			log.Printf("main: watchdog detected no internet in %s mode; attempting phone hotspot (%s, attempt %d/5)", netSt.Mode, reason, failCount+1)
-			if err := netMgr.SwitchToHotspot(reason); err == nil {
+			log.Printf("main: watchdog detected no internet in %s mode; attempting phone hotspot (%s, max_attempts=%d)", netSt.Mode, reason, attempts)
+			if err := netMgr.SwitchToHotspotWithRetries(reason, attempts, retryDelay); err == nil {
 				failCount = 0
 				hqCli.Reconnect()
 				ep.PlayTone("hotspot")
 			} else {
-				failCount++
+				if netSt.Mode == netmode.ModeHotspot {
+					failCount = 5
+				} else {
+					failCount++
+				}
 				if failCount >= 5 {
 					log.Printf("main: watchdog failed 5 consecutive times; keeping F50 Wi-Fi AP + Cellular mode until next connect")
-					_ = netMgr.SwitchToCellular("watchdog max retries reached")
 				}
 			}
 		}
