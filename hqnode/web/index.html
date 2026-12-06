@@ -34,12 +34,14 @@
     position: sticky; top: 0; z-index: 20;
     background: rgba(13, 15, 18, 0.92); backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--border);
-    padding: calc(12px + env(safe-area-inset-top)) 16px 12px 16px;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: calc(10px + env(safe-area-inset-top)) 14px 10px 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: nowrap;
   }
-  .brand { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px; cursor: pointer; }
-  .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
-  .tabs { display: flex; gap: 6px; flex-wrap: nowrap; align-items: center; }
+  .brand { display: flex; align-items: center; gap: 8px; cursor: pointer; flex-shrink: 0; }
+  .brand img { width: 32px; height: 32px; border-radius: 8px; display: block; box-shadow: 0 2px 8px rgba(0,0,0,0.4); }
+  .brand .brand-name { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .tabs { display: flex; gap: 6px; flex-wrap: nowrap; align-items: center; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
   .tab {
     position: relative;
     display: inline-flex; align-items: center; justify-content: center; gap: 5px;
@@ -222,12 +224,37 @@
   }
   .mood-chip:hover { background: var(--panel-hover); }
   .mood-chip.active { background: #fff; color: #0d0f12; border-color: #fff; font-weight: 600; }
+
+  @media (max-width: 640px) {
+    body { padding-bottom: calc(146px + env(safe-area-inset-bottom)); }
+    header { padding: calc(8px + env(safe-area-inset-top)) 10px 8px 10px; gap: 6px; }
+    .brand .brand-name { display: none; }
+    .brand img { width: 30px; height: 30px; border-radius: 8px; }
+    .tabs { gap: 2px; }
+    .tab { width: 36px; height: 36px; border-radius: 9px; }
+    .tab svg { width: 19px; height: 19px; }
+    main { padding: 12px 12px; }
+    .pl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .shelf-card { flex: 0 0 134px; }
+    .shelf-title { font-size: 17px; margin-bottom: 10px; }
+    .player-bar { padding: 8px 12px calc(8px + env(safe-area-inset-bottom)) 12px; }
+    .player-top { gap: 8px; }
+    .now-playing { flex: 1 1 55%; }
+    .controls { gap: 6px; }
+    .controls button.btn { width: 34px; height: 34px; }
+    .controls button.btn.primary { width: 38px; height: 38px; }
+    .target-box { width: 100%; justify-content: space-between; gap: 8px; }
+    .target-box #target-select { flex: 1; min-width: 0; }
+    .target-box #vol-bar { width: 84px !important; }
+    .track { padding: 7px 8px; gap: 10px; }
+    .track img { width: 42px; height: 42px; }
+    .track .dur { display: none; }
+  }
 </style>
 </head>
 <body>
 
 <header>
-  <div class="brand" id="brand-home" title="Home"><span class="dot"></span> HQNode</div>
   <nav class="tabs">
     <button class="tab active" data-tab="home" title="Home" aria-label="Home">
       <svg viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
@@ -252,6 +279,10 @@
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
     </button>
   </nav>
+  <div class="brand" id="brand-home" title="HQNode Home">
+    <span class="brand-name">HQNode</span>
+    <img src="/icon-192.png" alt="HQNode">
+  </div>
 </header>
 
 <main>
