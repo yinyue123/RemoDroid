@@ -292,14 +292,13 @@
 
   <section id="tab-playlists" style="display:none;">
     <div class="subtabs">
-      <button class="subtab active" data-lib="liked">Liked Music</button>
-      <button class="subtab" data-lib="albums">Albums</button>
-      <button class="subtab" data-lib="artists">Artists</button>
       <button class="subtab" data-lib="playlists">Playlists</button>
       <button class="subtab" data-lib="songs">Songs</button>
+      <button class="subtab" data-lib="albums">Albums</button>
+      <button class="subtab" data-lib="artists">Artists</button>
     </div>
     <div class="row" style="justify-content:space-between;">
-      <strong id="pl-header">Your Liked Music</strong>
+      <strong id="pl-header">Library</strong>
       <div class="row" style="margin:0;">
         <button id="pl-back" class="btn" style="display:none;">Back</button>
         <button id="pl-play-all" class="btn primary" style="display:none;">Play All</button>
@@ -443,7 +442,7 @@ let likedTracks = [];
 let currentPlaylistTracks = [];
 let seeking = false;
 let ws = null;
-let viewState = { tab: 'home', lib: 'liked', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
+let viewState = { tab: 'home', lib: 'all', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
 
 function saveViewState(patch) {
   Object.assign(viewState, patch || {});
@@ -933,8 +932,8 @@ $('explore-refresh').onclick = () => {
   loadExplore();
 };
 
-// Library (Liked / Albums / Artists / Playlists / Songs)
-let currentLibTab = 'liked';
+// Library (All mixed by default + optional filter pills: Playlists / Songs / Albums / Artists)
+let currentLibTab = 'all';
 let currentLibDetail = null; // { type: 'album'|'artist'|'playlist', id, title }
 let libLoadGen = 0;
 
@@ -980,8 +979,35 @@ function renderPlaylistsGrid(grid, playlists) {
   });
 }
 
+function renderLibraryAllGrid(grid, items) {
+  grid.innerHTML = '';
+  if (!items.length) {
+    grid.innerHTML = '<div class="muted">Library is empty.</div>';
+    return;
+  }
+  items.forEach(it => {
+    const card = document.createElement('div');
+    card.className = 'pl-card' + (it.kind === 'artist' ? ' artist-card' : '');
+    if (it.id === 'LM' && !it.thumbnail) {
+      card.innerHTML = `<div style="width:100%;aspect-ratio:1;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#6366f1,#ec4899);"><svg viewBox="0 0 24 24" width="56" height="56" fill="#fff"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/></svg></div><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+    } else {
+      card.innerHTML = `<img src="${it.thumbnail || ''}" loading="lazy"><div class="info"><div class="title"></div><div class="cnt"></div></div>`;
+    }
+    card.querySelector('.title').textContent = it.title;
+    card.querySelector('.cnt').textContent = it.subtitle || '';
+    card.onclick = () => {
+      if (it.kind === 'artist') openArtist(it.id, it.title);
+      else if (it.kind === 'album') openAlbum(it.id, it.title);
+      else openPlaylist(it.id, it.title);
+    };
+    grid.appendChild(card);
+  });
+}
+
 function renderLibraryTabData(tab, data) {
-  if (tab === 'liked' || tab === 'songs') {
+  if (tab === 'all') {
+    renderLibraryAllGrid($('pl-grid'), data.items || []);
+  } else if (tab === 'liked' || tab === 'songs') {
     currentPlaylistTracks = data.tracks || [];
     if (tab === 'liked') likedTracks = currentPlaylistTracks;
     $('pl-play-all').style.display = currentPlaylistTracks.length ? 'inline-block' : 'none';
@@ -1001,7 +1027,7 @@ async function loadLibrary(kind) {
   if (kind) currentLibTab = kind;
   currentLibDetail = null;
   detailReturnTab = 'playlists';
-  const tab = currentLibTab;
+  const tab = currentLibTab || 'all';
   const gen = ++libLoadGen;
   saveViewState({ tab: 'playlists', lib: tab, detailType: '', detailId: '', detailTitle: '' });
   document.querySelectorAll('.subtab').forEach(b => {
@@ -1011,12 +1037,13 @@ async function loadLibrary(kind) {
   showNotice('');
 
   const meta = {
+    all:       { header: 'Library',                           url: '/api/library/all',            cacheKey: 'lib:all' },
     liked:     { header: 'Your Liked Music',                  url: '/api/library/liked?limit=150', cacheKey: 'liked' },
     albums:    { header: 'Your Library Albums',               url: '/api/library/albums',          cacheKey: 'lib:albums' },
     artists:   { header: 'Your Subscribed & Library Artists', url: '/api/library/artists',         cacheKey: 'lib:artists' },
     songs:     { header: 'Your Library Songs',                url: '/api/library/songs',           cacheKey: 'lib:songs' },
     playlists: { header: 'Your Library Playlists',            url: '/api/library/playlists',       cacheKey: 'lib:playlists' },
-  }[tab] || { header: 'Your Liked Music', url: '/api/library/liked?limit=150', cacheKey: 'liked' };
+  }[tab] || { header: 'Library', url: '/api/library/all', cacheKey: 'lib:all' };
 
   $('pl-header').textContent = meta.header;
   if (tab === 'liked' || tab === 'songs') {
@@ -1171,7 +1198,11 @@ async function openPlaylist(id, title) {
 }
 
 document.querySelectorAll('.subtab').forEach(btn => {
-  btn.onclick = () => loadLibrary(btn.dataset.lib);
+  btn.onclick = () => {
+    // Clicking the already-active filter pill toggles back to unified 'all' Library view (just like YouTube Music)
+    const next = (currentLibTab === btn.dataset.lib && !currentLibDetail) ? 'all' : btn.dataset.lib;
+    loadLibrary(next);
+  };
 });
 function loadPlaylists() { loadLibrary(currentLibTab); }
 $('pl-refresh').onclick = () => {

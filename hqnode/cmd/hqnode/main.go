@@ -290,6 +290,76 @@ func main() {
 		writeJSON(w, 200, map[string]any{"tracks": tracks})
 	}))
 
+	mux.HandleFunc("/api/library/all", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		serveCached(w, r, "lib_all", 500, func() (any, error) {
+			var (
+				pls     []ytm.Playlist
+				albums  []ytm.Album
+				artists []ytm.Artist
+				wg      sync.WaitGroup
+			)
+			wg.Add(3)
+			go func() { defer wg.Done(); pls, _ = ytmClient.LibraryPlaylists(40) }()
+			go func() { defer wg.Done(); albums, _ = ytmClient.LibraryAlbums(40) }()
+			go func() { defer wg.Done(); artists, _ = ytmClient.LibraryArtists(40) }()
+			wg.Wait()
+
+			items := []ytm.ShelfItem{
+				{
+					Kind:     "playlist",
+					ID:       "LM",
+					Title:    "Liked Music",
+					Subtitle: "Auto playlist",
+				},
+			}
+			// Interleave playlists, albums, and artists nicely (Liked first, then playlists/albums/artists)
+			for _, p := range pls {
+				if p.ID == "LM" {
+					continue
+				}
+				sub := "Playlist"
+				if p.Count != "" {
+					sub = "Playlist · " + p.Count + " tracks"
+				}
+				items = append(items, ytm.ShelfItem{
+					Kind:      "playlist",
+					ID:        p.ID,
+					Title:     p.Title,
+					Subtitle:  sub,
+					Thumbnail: p.Thumbnail,
+				})
+			}
+			for _, a := range albums {
+				sub := "Album"
+				if a.Artist != "" {
+					sub = "Album · " + a.Artist
+				}
+				items = append(items, ytm.ShelfItem{
+					Kind:      "album",
+					ID:        a.ID,
+					Title:     a.Title,
+					Subtitle:  sub,
+					Artist:    a.Artist,
+					Thumbnail: a.Thumbnail,
+				})
+			}
+			for _, ar := range artists {
+				sub := "Artist"
+				if ar.Subscribers != "" {
+					sub = "Artist · " + ar.Subscribers
+				}
+				items = append(items, ytm.ShelfItem{
+					Kind:      "artist",
+					ID:        ar.ID,
+					Title:     ar.Name,
+					Subtitle:  sub,
+					Thumbnail: ar.Thumbnail,
+				})
+			}
+			return map[string]any{"items": items}, nil
+		})
+	}))
+
 	mux.HandleFunc("/api/library/liked", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		serveCached(w, r, "liked", 400, func() (any, error) {
