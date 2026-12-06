@@ -197,11 +197,22 @@ async def trackpad(browser, http_port, probe, logs):
     # two fingers: tap = right click at the pointer; drag up = scroll down (natural)
     await asyncio.sleep(0.4)
     r = await click_at(x - 20, y, b=3, fingers=2)
+    cur_r = await box("#tpCursor")
     ok["right_click"] = r == p1
     probe.drain()
     await drag(x - 20, y + 40, 0, -80, steps=10, ms=30, fingers=2)
     ev = await probe.wait(lambda e: e["ev"] == "button" and e["b"] in (4, 5))
     ok["scroll_down"] = bool(ev and ev["b"] == 5)
+    # the scroll strip at the pad's right edge: one finger up = scroll down too, and the pointer stays put
+    await page.wait_for_timeout(1500)  # the scroll's momentum
+    sb = await box("#tpStrip")
+    probe.drain()
+    await drag(sb["x"] + sb["width"] / 2, sb["y"] + sb["height"] - 15, 0, -80, steps=10, ms=30)
+    ev = await probe.wait(lambda e: e["ev"] == "button" and e["b"] in (4, 5))
+    ok["strip_scrolls"] = bool(ev and ev["b"] == 5)
+    ok["strip_keeps_cursor"] = await box("#tpCursor") == cur_r
+    await page.wait_for_timeout(1500)
+    ok["strip_keeps_pointer"] = await click_at(x, y) == p1
     # taps as forgiving as iOS's: up to 450 ms and 12 px; a longer hold isn't a click; and a finger whose
     # lift the page never got (iOS can drop one) doesn't turn every later tap into a second finger
     await page.wait_for_timeout(1500)  # the scroll's momentum

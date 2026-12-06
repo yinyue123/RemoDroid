@@ -16,7 +16,7 @@ const DEFAULTS = {
   screenOff: true, lockOnDisc: true, grace: 10, rotation: 'auto', clipSync: true, autoPaste: false, overheat: 45,
   destDir: '/sdcard/DCIM/RemoDroid', mediaScan: true, overwrite: false, maxMb: 2048, route: 'auto', relay: false,
   audio: true, sound: true, swapCmd: 'auto', turn: '',
-  touchCtl: 'auto', tpMove: 1, tpScroll: 1, tpNatural: true
+  touchCtl: 'auto', tpMove: 1, tpScroll: 1, tpNatural: true, tpStrip: true
 };
 const S = Object.assign({}, DEFAULTS);
 /* The gamepad's settings (layout, edited positions, see-through, swipe speed, zoom) also live in a cookie,
@@ -1989,6 +1989,37 @@ for (const el of [stage, tpSurface]) {
   el.addEventListener('pointercancel', e => { if (tpTake(e)) tpTouch('cancel', e); });
 }
 tpSurface.addEventListener('wheel', e => { if (tp.on) tpWheel(e); }, { passive: false });
+/* the scroll strip at the pad's right edge: one finger up and down scrolls at the pointer, the way two do
+ * on the pad (same speed, direction and momentum); it keeps its finger to itself */
+const tpStrip = $('#tpStrip'), tpStripG = { id: null, y: 0, ts: 0, v: 0 };
+function tpStripTouch(type, e) {
+  e.preventDefault(); e.stopPropagation();
+  const g = tpStripG;
+  if (type === 'down') {
+    if (g.id !== null) return; /* one finger at a time */
+    closeMenu(); tpMomStop();
+    try { tpStrip.setPointerCapture(e.pointerId); } catch (_) {}
+    Object.assign(g, { id: e.pointerId, y: e.clientY, ts: e.timeStamp, v: 0 });
+    tpStrip.classList.add('on'); tpDiag.downs++;
+    return;
+  }
+  if (e.pointerId !== g.id) return;
+  if (type === 'move') {
+    const dy = e.clientY - g.y, dt = Math.max(8, e.timeStamp - g.ts);
+    g.y = e.clientY; g.ts = e.timeStamp;
+    g.v = g.v * .5 + dy / dt * .5;
+    tpScroll(0, dy);
+    return;
+  }
+  g.id = null; tpStrip.classList.remove('on');
+  if (type === 'up') { tpDiag.ups++; unmute(); if (e.timeStamp - g.ts < 80) tpMomentum(0, g.v); }
+  else tpDiag.cancels++;
+  tpDiag.last = 'scroll strip';
+}
+for (const [ev, type] of [['pointerdown', 'down'], ['pointermove', 'move'], ['pointerup', 'up'], ['pointercancel', 'cancel']])
+  tpStrip.addEventListener(ev, e => { if (tp.on) tpStripTouch(type, e); });
+const tpStripSync = () => tpad.classList.toggle('nostrip', !S.tpStrip);
+tpStripSync();
 
 /* ---- the panel: trackpad, keyboard, collapsed (§6) ---- */
 function tpShow(state, animate = true) {
@@ -2155,13 +2186,17 @@ function tpSettings() {
   const nat = el('input', { type: 'checkbox', class: 'sw', 'aria-label': 'Natural scrolling' });
   nat.checked = !!S.tpNatural;
   nat.addEventListener('change', () => { S.tpNatural = nat.checked; save(); });
+  const strip = el('input', { type: 'checkbox', class: 'sw', 'aria-label': 'Scroll strip' });
+  strip.checked = !!S.tpStrip;
+  strip.addEventListener('change', () => { S.tpStrip = strip.checked; save(); tpStripSync(); });
   box.append(
     el('div', { class: 'hd' }, el('span', { text: 'Trackpad' }), el('button', { type: 'button', text: '✕', 'aria-label': 'Close', onclick: tpSetClose })),
     ...slider('Move speed', .25, 3, .05, S.tpMove, x, n => { S.tpMove = n; save(); }),
     ...slider('Scrolling speed', .25, 3, .05, S.tpScroll, x, n => { S.tpScroll = n; save(); }),
     el('div', { class: 'row sw-row' }, el('span', { text: 'Natural scrolling · the content follows the fingers' }), nat),
+    el('div', { class: 'row sw-row' }, el('span', { text: 'Scroll strip · one finger at the pad\'s right edge scrolls' }), strip),
     el('div', { class: 'btns' }, el('button', { type: 'button', class: 'btn', text: 'Reset', onclick: () => {
-      Object.assign(S, { tpMove: DEFAULTS.tpMove, tpScroll: DEFAULTS.tpScroll, tpNatural: DEFAULTS.tpNatural });
+      Object.assign(S, { tpMove: DEFAULTS.tpMove, tpScroll: DEFAULTS.tpScroll, tpNatural: DEFAULTS.tpNatural, tpStrip: DEFAULTS.tpStrip }); tpStripSync();
       const p = tpPrefs(); p.portrait = {}; p.landscape = {};
       save(); tpSetClose(); tpShow(p.state); tpSettings();
     } })));

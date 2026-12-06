@@ -185,6 +185,7 @@ the picture. It is all one big trackpad, and the panel is just the comfortable p
 | Tap, then touch again and drag | drag (hold the button while moving), like "Dragging" in macOS settings | 0x03 down, moves, up |
 | Two-finger tap | right click | 0x03 down/up, button 2 |
 | Two fingers move together | scroll, with momentum after a flick | 0x02 wheel at the cursor |
+| One finger up or down on the scroll strip (the pad's right edge, 44 pt, ridged) | scroll, like two fingers (same speed, direction, momentum); the pointer stays put | 0x02 wheel at the cursor |
 | Two fingers spread / pinch | zoom the view (§4) | nothing |
 | Three-finger tap | middle click | 0x03 down/up, button 1 |
 
@@ -327,6 +328,7 @@ that is how you try the speed.
 | Move speed | slider, 0.25×–3× | 1× |
 | Scrolling speed | slider, 0.25×–3× | 1× |
 | Natural scrolling | on / off (off: drag up and the content moves down, like a Windows wheel) | on |
+| Scroll strip | on / off: the one-finger scroll strip at the pad's right edge | on |
 | Reset | button: both speeds, scrolling direction and the panel's sizes back to the defaults | |
 
 The speed changes the gain (§5) as a whole: at 2× every movement of the finger moves the cursor twice
