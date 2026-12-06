@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -243,6 +245,42 @@ func (m *Manager) SwitchToCellular(reason string) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	return m.switchToCellularLocked(reason)
+}
+
+// HasInternet checks whether F50 currently has working outbound internet (preferring checkURL if provided).
+func (m *Manager) HasInternet(checkURL string) bool {
+	if checkURL != "" {
+		hc := &http.Client{Timeout: 4 * time.Second}
+		resp, err := hc.Get(checkURL)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode < 500 {
+				return true
+			}
+		}
+	}
+	for _, addr := range []string{"223.5.5.5:53", "1.1.1.1:53"} {
+		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
+	}
+	return false
+}
+
+// ReconnectIfOffline checks internet reachability; if offline, it attempts to connect
+// to the configured phone hotspot. Returns switched=true if hotspot connection succeeded.
+func (m *Manager) ReconnectIfOffline(checkURL, reason string) (bool, error) {
+	if m.HasInternet(checkURL) {
+		m.notify("Internet is online (" + m.Mode() + "); reconnecting HQNode")
+		return false, nil
+	}
+	m.notify("No internet detected (" + reason + "); attempting phone hotspot...")
+	if err := m.SwitchToHotspot(reason); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (m *Manager) cancelPending() {

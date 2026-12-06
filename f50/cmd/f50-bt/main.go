@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"f50-bt/internal/a2dp"
@@ -81,6 +82,22 @@ func main() {
 					hqCli.Reconnect()
 					ep.PlayTone("hotspot")
 				}
+			case "1004":
+				healthURL := ""
+				if u := strings.TrimRight(hqCli.Status().ServerURL, "/"); u != "" {
+					healthURL = u + "/healthz"
+				}
+				switched, err := netMgr.ReconnectIfOffline(healthURL, "dial 1004")
+				if err != nil {
+					ep.PlayTone("error")
+				} else {
+					hqCli.Reconnect()
+					if switched {
+						ep.PlayTone("hotspot")
+					} else {
+						ep.PlayTone("cellular")
+					}
+				}
 			default:
 				if !hqCli.HandleDial(number) {
 					setNotice(fmt.Sprintf("Dialed %s (1001=Cellular, 1002=Hotspot, 1011-1014=Modes, 2xxx-4xxx/6xxx=Catalog, 5xxx=Track)", number))
@@ -131,6 +148,57 @@ func main() {
 		log.Printf("main: PBAP profile not yet registered after 5s; continuing startup")
 	}
 	bt = bluetooth.NewManager()
+
+	// Network watchdog: while connected to the car, auto-reconnect to the configured phone hotspot
+	// if hotspot drops or if cellular has no internet for ~30s.
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		offlineCount := 0
+		var lastAutoAttempt time.Time
+		for range ticker.C {
+			_, hfpConn, _, _ := hfpSrv.Status()
+			if !hfpConn && !ep.Status().Connected {
+				offlineCount = 0
+				continue
+			}
+			netSt := netMgr.Status()
+			if netSt.Mode == netmode.ModeSwitching || netSt.Hotspot.SSID == "" {
+				continue
+			}
+			hqSt := hqCli.Status()
+			healthURL := ""
+			if u := strings.TrimRight(hqSt.ServerURL, "/"); u != "" {
+				healthURL = u + "/healthz"
+			}
+			if hqSt.Connected || netMgr.HasInternet(healthURL) {
+				offlineCount = 0
+				continue
+			}
+			offlineCount++
+			if offlineCount < 2 {
+				continue
+			}
+			cooldown := 45 * time.Second
+			if netSt.Mode == netmode.ModeCellular {
+				cooldown = 3 * time.Minute
+			}
+			if time.Since(lastAutoAttempt) < cooldown {
+				continue
+			}
+			lastAutoAttempt = time.Now()
+			offlineCount = 0
+			reason := "no internet auto-fallback"
+			if netSt.Mode == netmode.ModeHotspot {
+				reason = "hotspot auto-reconnect"
+			}
+			log.Printf("main: watchdog detected no internet in %s mode; attempting phone hotspot (%s)", netSt.Mode, reason)
+			if err := netMgr.SwitchToHotspot(reason); err == nil {
+				hqCli.Reconnect()
+				ep.PlayTone("hotspot")
+			}
+		}
+	}()
 
 	mux := http.NewServeMux()
 

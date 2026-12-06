@@ -56,6 +56,7 @@ var DefaultContacts = []Contact{
 	{Handle: "6.vcf", Name: "F Gemini", Number: "1003"},
 	{Handle: "7.vcf", Name: "G Cellular", Number: "1001"},
 	{Handle: "8.vcf", Name: "H Hotspot", Number: "1002"},
+	{Handle: "9.vcf", Name: "I Reconnect", Number: "1004"},
 }
 
 // HFPStatus summarizes the virtual phone (HFP AG) state.
