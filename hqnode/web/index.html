@@ -474,18 +474,20 @@ function syncAudioWithState() {
   (state.devices || []).forEach(d => {
     const opt = document.createElement('option');
     opt.value = d.id;
-    opt.textContent = `${d.name}${d.a2dp_ready ? ' (A2DP)' : ''}`;
+    const tag = d.net_mode === 'airplay' ? ' (AirPlay)' : (d.a2dp_ready ? ' (A2DP)' : '');
+    opt.textContent = `${d.name}${tag}`;
     sel.appendChild(opt);
   });
   sel.value = state.target || 'web';
 
   const pill = $('f50-pill');
   if (state.devices && state.devices.length > 0) {
-    const d = state.devices[0];
-    pill.textContent = d.a2dp_ready ? `${d.name} Ready` : `${d.name} Online`;
+    const activeDev = state.devices.find(d => d.id === state.target) || state.devices[0];
+    const readyLabel = activeDev.net_mode === 'airplay' ? 'AirPlay' : (activeDev.a2dp_ready ? 'Ready' : 'Online');
+    pill.textContent = `${activeDev.name} ${readyLabel}`;
     pill.className = 'pill online';
   } else {
-    pill.textContent = 'F50 Offline';
+    pill.textContent = 'No Devices';
     pill.className = 'pill';
   }
 
