@@ -168,6 +168,7 @@
     font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: var(--muted);
   }
   .pill.online { background: rgba(34,197,94,0.16); color: var(--green); }
+  #target-select.online { border-color: #1f4d34; background: #13281d; color: #4ade80; font-weight: 600; }
   .lock-btn {
     width: 30px; height: 30px; padding: 0; border-radius: 8px;
     display: none; align-items: center; justify-content: center; flex-shrink: 0;
@@ -533,13 +534,12 @@
       </div>
 
       <div class="target-box">
-        <span id="f50-pill" class="pill">F50 Offline</span>
-        <button id="btn-lock-remote" class="btn sm lock-btn" title="Lock Screen Remote (iOS/Mobile)" aria-label="Lock Screen Remote">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
-        </button>
         <select id="target-select" style="padding:6px 10px;font-size:12px;">
           <option value="web">This Browser</option>
         </select>
+        <button id="btn-lock-remote" class="btn sm lock-btn" title="Lock Screen Remote (iOS/Mobile)" aria-label="Lock Screen Remote">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        </button>
         <input id="vol-bar" type="range" min="0" max="100" value="80" style="width:76px;" title="Volume">
       </div>
     </div>
@@ -861,29 +861,20 @@ function syncAudioWithState() {
   const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
   $('q-count').textContent = state.queue.length;
 
-  // Update target dropdown
+  // Update target dropdown (combines device status + selector in one control)
   const sel = $('target-select');
-  const prevVal = sel.value;
   sel.innerHTML = '<option value="web">This Browser</option>';
   (state.devices || []).forEach(d => {
     const opt = document.createElement('option');
     opt.value = d.id;
-    const tag = d.net_mode === 'airplay' ? ' (AirPlay)' : (d.a2dp_ready ? ' (A2DP)' : '');
-    opt.textContent = `${d.name}${tag}`;
+    const isReady = d.net_mode === 'airplay' || !!d.a2dp_ready;
+    const tag = d.net_mode === 'airplay' ? 'AirPlay' : (d.a2dp_ready ? 'Ready' : 'Online');
+    opt.textContent = `${isReady ? '●' : '○'} ${d.name} (${tag})`;
     sel.appendChild(opt);
   });
   sel.value = state.target || 'web';
-
-  const pill = $('f50-pill');
-  if (state.devices && state.devices.length > 0) {
-    const activeDev = state.devices.find(d => d.id === state.target) || state.devices[0];
-    const readyLabel = activeDev.net_mode === 'airplay' ? 'AirPlay' : (activeDev.a2dp_ready ? 'Ready' : 'Online');
-    pill.textContent = `${activeDev.name} ${readyLabel}`;
-    pill.className = 'pill online';
-  } else {
-    pill.textContent = 'No Devices';
-    pill.className = 'pill';
-  }
+  const activeDev = (state.devices || []).find(d => d.id === state.target);
+  sel.classList.toggle('online', !!(activeDev && (activeDev.net_mode === 'airplay' || activeDev.a2dp_ready)));
 
   if (cur) {
     $('np-title').textContent = cur.title;
