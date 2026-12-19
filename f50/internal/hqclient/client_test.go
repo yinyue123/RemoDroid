@@ -1,6 +1,7 @@
 package hqclient
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -83,5 +84,17 @@ func TestBuildStableCatalogYouTubePlaylists(t *testing.T) {
 		if !ok || entry.Kind != "yt_playlist" {
 			t.Fatalf("expected yt_playlist entry for %s, got %+v", c.Number, entry)
 		}
+	}
+}
+
+func TestIsA2DPUnavailableErr(t *testing.T) {
+	if isA2DPUnavailableErr(nil) {
+		t.Fatal("nil error should not match")
+	}
+	if !isA2DPUnavailableErr(errors.New("no A2DP audio device connected")) {
+		t.Fatal("expected A2DP disconnected error to match")
+	}
+	if isA2DPUnavailableErr(errors.New("stream HTTP 502")) {
+		t.Fatal("HTTP error should still be treated as track error")
 	}
 }

@@ -101,6 +101,7 @@
     padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 13px;
     background: #1b2230; border: 1px solid #2b364d; display: none;
     box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+    cursor: pointer;
   }
   .notice.err { background: #3b131b; border-color: #ef4444; color: #fecdd3; font-weight: 500; }
 
@@ -533,12 +534,47 @@ function fmtTime(sec) {
   return m + ':' + (s < 10 ? '0' : '') + s;
 }
 
-function showNotice(msg, isErr) {
+let noticeTimer = null;
+let deviceNotice = null;
+
+function showNotice(msg, isErr, opts = {}) {
   const el = $('notice');
-  if (!msg) { el.style.display = 'none'; return; }
+  if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
+  if (!msg) {
+    deviceNotice = null;
+    el.style.display = 'none';
+    return;
+  }
+  deviceNotice = opts.deviceNotice || null;
   el.textContent = msg;
+  el.title = 'Click to dismiss';
   el.className = 'notice' + (isErr ? ' err' : '');
   el.style.display = 'block';
+  if (!isErr && !opts.sticky) {
+    noticeTimer = setTimeout(() => showNotice(''), 4500);
+  }
+}
+$('notice').onclick = () => showNotice('');
+
+function maybeClearDeviceNotice() {
+  if (!deviceNotice) return;
+  if (!state || state.target === 'web') {
+    showNotice('');
+    return;
+  }
+  const activeDev = (state.devices || []).find(d => d.id === state.target);
+  if (!activeDev) return;
+  if (activeDev.name !== deviceNotice.device) {
+    showNotice('');
+    return;
+  }
+  if (state.status === 'playing' || activeDev.status === 'playing') {
+    showNotice('');
+    return;
+  }
+  if (deviceNotice.isA2DP && activeDev.a2dp_ready) {
+    showNotice('');
+  }
 }
 
 async function api(url, opts = {}) {
@@ -730,7 +766,7 @@ async function doSearch() {
   if (!q) return;
   const flt = $('search-filter').value;
   saveViewState({ tab: 'search', q, filter: flt });
-  showNotice('Searching...');
+  showNotice('Searching...', false, { sticky: true });
   try {
     if (q.includes('list=')) {
       const data = await api('/api/playlist?id=' + encodeURIComponent(q));
@@ -1470,7 +1506,7 @@ $('queue-clear').onclick = () => api('/api/queue/clear', { method: 'POST' }).cat
 $('queue-radio').onclick = async () => {
   const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
   if (!cur) return showNotice('Play a song first to start a similar radio', true);
-  showNotice('Loading similar tracks...');
+  showNotice('Loading similar tracks...', false, { sticky: true });
   try {
     const data = await api('/api/radio?video_id=' + encodeURIComponent(cur.id));
     const more = (data.tracks || []).filter(t => t.id !== cur.id);
@@ -1503,7 +1539,7 @@ async function loadSettings() {
 $('save-cookies').onclick = async () => {
   const raw = $('cookies-input').value.trim();
   if (!raw) return showNotice('Please paste cookies first', true);
-  showNotice('Verifying cookies with YouTube Music...');
+  showNotice('Verifying cookies with YouTube Music...', false, { sticky: true });
   try {
     await api('/api/settings/cookies', { method: 'POST', body: JSON.stringify({ cookies: raw }) });
     $('cookies-input').value = '';
@@ -1760,8 +1796,12 @@ function connectWS() {
       if (msg.type === 'state' && msg.state) {
         state = msg.state;
         syncAudioWithState();
+        maybeClearDeviceNotice();
       } else if (msg.type === 'error' && msg.message) {
-        showNotice((msg.device || 'F50') + ' Error: ' + msg.message, true);
+        const devName = msg.device || 'F50';
+        showNotice(devName + ' Error: ' + msg.message, true, {
+          deviceNotice: { device: devName, isA2DP: /a2dp/i.test(msg.message) }
+        });
       }
     } catch {}
   };

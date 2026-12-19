@@ -517,6 +517,13 @@ func (c *Client) handleCommand(raw []byte) {
 	}
 }
 
+func isA2DPUnavailableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "no a2dp audio device connected")
+}
+
 func (c *Client) startPlayback(trackID, title, artist, album string, duration int, streamPath string, startSec int) {
 	if startSec < 0 {
 		startSec = 0
@@ -532,6 +539,7 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 	c.streamPath = streamPath
 	c.basePos = startSec
 	c.playStatus = "playing"
+	c.lastErr = ""
 	cfg := c.cfg
 	c.mu.Unlock()
 
@@ -551,7 +559,7 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 			if !stillMine {
 				return
 			}
-			if err == nil {
+			if err == nil || isA2DPUnavailableErr(err) {
 				break
 			}
 			log.Printf("hqclient: playback attempt %d/%d failed for %s: %v", attempt, maxAttempts, trackID, err)
@@ -577,6 +585,17 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 			return
 		}
 		if err != nil {
+			if isA2DPUnavailableErr(err) {
+				log.Printf("hqclient: A2DP not connected for %s; pausing without skipping", trackID)
+				_ = c.sendJSON(map[string]any{
+					"type":     "error",
+					"track_id": trackID,
+					"message":  err.Error(),
+					"skip":     false,
+				})
+				c.pushState()
+				return
+			}
 			log.Printf("hqclient: playback failed after %d attempts for %s: %v; requesting next track", maxAttempts, trackID, err)
 			_ = c.sendJSON(map[string]any{
 				"type":     "error",
@@ -602,12 +621,16 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 // unless something is already playing.
 func (c *Client) OnBluetoothConnected(mac string) {
 	c.mu.Lock()
+	if strings.Contains(strings.ToLower(c.lastErr), "a2dp") {
+		c.lastErr = ""
+	}
 	if c.autoPlayRun {
 		c.mu.Unlock()
 		return
 	}
 	c.autoPlayRun = true
 	c.mu.Unlock()
+	c.pushState()
 	defer func() {
 		c.mu.Lock()
 		c.autoPlayRun = false
