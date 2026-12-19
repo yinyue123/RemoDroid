@@ -268,19 +268,34 @@
     padding-bottom: 12px; border-bottom: 1px solid var(--border);
   }
   .lyrics-header img { width: 48px; height: 48px; border-radius: 6px; object-fit: cover; background: #222; flex-shrink: 0; }
-  .lyrics-body { max-width: 720px; padding: 4px 2px 45vh; }
+  .lyrics-body {
+    max-width: 760px; margin: 0 auto; text-align: center;
+    padding: 8vh 16px 45vh; overflow-x: hidden;
+  }
   .lyrics-plain {
-    font-size: 18px; line-height: 1.85; color: #f1f5f9; white-space: pre-wrap;
-    word-break: break-word; letter-spacing: 0.01em;
+    font-size: 18px; line-height: 2.0; color: #e2e8f0; white-space: pre-wrap;
+    word-break: break-word; letter-spacing: 0.01em; text-align: center;
   }
   .lyric-line {
-    font-size: 19px; line-height: 1.65; color: #7e8796; padding: 6px 8px;
-    margin: 2px -8px; border-radius: 8px; cursor: pointer;
-    transition: color 0.18s, background 0.18s, transform 0.18s;
+    font-size: 18px; line-height: 1.6; color: rgba(203, 213, 225, 0.38); font-weight: 500;
+    padding: 10px 14px; margin: 4px 0; border-radius: 12px; cursor: pointer;
+    transform: scale(0.95); transform-origin: center center; will-change: transform, color;
+    transition:
+      transform 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+      color 0.35s ease,
+      text-shadow 0.42s ease,
+      padding 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+      background 0.25s ease;
   }
-  .lyric-line:hover { color: #cbd5e1; background: rgba(255,255,255,0.04); }
-  .lyric-line.active { color: #fff; font-weight: 700; background: rgba(255,255,255,0.06); }
-  .lyrics-source { margin-top: 22px; font-size: 12px; color: var(--muted); }
+  .lyric-line:hover { color: rgba(241, 245, 249, 0.85); background: rgba(255,255,255,0.04); }
+  .lyric-line.near { color: rgba(226, 232, 240, 0.65); transform: scale(0.99); }
+  .lyric-line.active {
+    color: #fff; font-weight: 800; padding: 16px 14px;
+    transform: scale(1.26);
+    text-shadow: 0 0 26px rgba(255, 255, 255, 0.35), 0 2px 14px rgba(239, 68, 68, 0.28);
+    background: transparent;
+  }
+  .lyrics-source { margin-top: 28px; font-size: 12px; color: var(--muted); text-align: center; }
   .now-playing { cursor: pointer; }
 
   @media (max-width: 640px) {
@@ -307,6 +322,9 @@
     .track { padding: 7px 8px; gap: 10px; }
     .track img { width: 42px; height: 42px; }
     .track .dur { display: none; }
+    .lyrics-body { padding: 6vh 12px 45vh; }
+    .lyric-line { font-size: 16px; padding: 9px 10px; }
+    .lyric-line.active { transform: scale(1.20); padding: 14px 10px; }
   }
 </style>
 </head>
@@ -1871,12 +1889,15 @@ function updateActiveLyricLine(forceScroll) {
   }
   if (activeIdx === lastActiveLyricIdx && !forceScroll) return;
   const body = $('lyrics-body');
-  if (lastActiveLyricIdx >= 0) {
-    const prevEl = body.querySelector(`.lyric-line[data-idx="${lastActiveLyricIdx}"]`);
-    if (prevEl) prevEl.classList.remove('active');
-  }
+  body.querySelectorAll('.lyric-line.active, .lyric-line.near').forEach(el => {
+    el.classList.remove('active', 'near');
+  });
   lastActiveLyricIdx = activeIdx;
   if (activeIdx >= 0) {
+    const prevNear = body.querySelector(`.lyric-line[data-idx="${activeIdx - 1}"]`);
+    if (prevNear) prevNear.classList.add('near');
+    const nextNear = body.querySelector(`.lyric-line[data-idx="${activeIdx + 1}"]`);
+    if (nextNear) nextNear.classList.add('near');
     const curEl = body.querySelector(`.lyric-line[data-idx="${activeIdx}"]`);
     if (curEl) {
       curEl.classList.add('active');
