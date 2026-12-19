@@ -87,6 +87,7 @@ func main() {
 	playHub := hub.NewHub(cacheMgr, filepath.Join(configDir, "player_state.json"))
 	geminiMgr := gemini.NewManager(configDir)
 	geminiMgr.SetDialContext(netMgr.DialContext)
+	imgProxy := newImageProxy(filepath.Join(cacheDir, "img"), netMgr.DialContext)
 
 	serveCached := func(w http.ResponseWriter, r *http.Request, key string, errStatus int, fetch func() (any, error)) {
 		if r.URL.Query().Get("cache") == "1" {
@@ -946,6 +947,9 @@ func main() {
 		}
 		writeJSON(w, 200, playHub.Snapshot())
 	}))
+
+	// Proxied image endpoint for YouTube/Google thumbnails (routes via outbound interface + disk cache)
+	mux.HandleFunc("/api/img", requireAuth(imgProxy.ServeHTTP))
 
 	// Audio stream endpoint (supports HTTP Range for browsers and ?start=<sec> for F50 seeking)
 	mux.HandleFunc("/api/stream/", requireAuth(func(w http.ResponseWriter, r *http.Request) {
