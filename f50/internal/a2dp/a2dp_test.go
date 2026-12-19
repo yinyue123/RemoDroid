@@ -37,11 +37,25 @@ func TestSBCBitrateForConfigNeverExceedsMaxBitpool(t *testing.T) {
 			if gotBP > maxBP {
 				t.Fatalf("sr=%d maxBP=%d bps=%d: ffmpeg bitpool=%d exceeds maxBP (mode=%s)", sr, maxBP, bps, gotBP, mode)
 			}
-			if sr == 44100 && maxBP == 53 && (mode != "stereo" || gotBP != 53) {
-				t.Fatalf("44.1k/53: expected stereo bitpool=53, got %s/%d (bps=%d)", mode, gotBP, bps)
+			if sr == 44100 && maxBP == 53 && (mode != "stereo" || gotBP != 51) {
+				t.Fatalf("44.1k/53: expected stereo bitpool=51, got %s/%d (bps=%d)", mode, gotBP, bps)
 			}
-			if sr == 48000 && maxBP == 53 && (mode != "stereo" || gotBP != 51) {
-				t.Fatalf("48k/53: expected stereo bitpool=51, got %s/%d (bps=%d)", mode, gotBP, bps)
+			if sr == 48000 && maxBP == 53 && (mode != "stereo" || gotBP != 48) {
+				t.Fatalf("48k/53: expected stereo bitpool=48, got %s/%d (bps=%d)", mode, gotBP, bps)
+			}
+		}
+	}
+
+	// Verify all RF quality tiers stay in SBC_MODE_STEREO and respect 2-DH3 MTU caps under degraded RF.
+	for _, sr := range []int{44100, 48000} {
+		for tier := 0; tier <= 2; tier++ {
+			wantBP, bps, mtuCap := sbcProfileForTier(sr, 53, tier)
+			mode, gotBP := ffmpegSBCBitpool(sr, bps)
+			if mode != "stereo" || gotBP != wantBP || gotBP > 53 {
+				t.Fatalf("sr=%d tier=%d: want stereo bp=%d, got %s bp=%d (bps=%d)", sr, tier, wantBP, mode, gotBP, bps)
+			}
+			if tier >= 1 && mtuCap > 360 {
+				t.Fatalf("sr=%d tier=%d: expected 2-DH3 mtuCap <= 360, got %d", sr, tier, mtuCap)
 			}
 		}
 	}

@@ -69,23 +69,46 @@ func (b *limitedBuffer) String() string {
 	return strings.TrimSpace(b.buf.String())
 }
 
-// sbcBitrateForConfig computes a target SBC bitpool (strictly <= negotiated maxBitpool)
-// and the corresponding FFmpeg -b:a bitrate (bps) for Stereo / 16 blocks / 8 subbands.
-// Using FFmpeg's libavcodec/sbcenc.c formula:
+// ErrBTBackpressure is returned when Bluetooth L2CAP writes are persistently falling
+// behind real-time due to RF interference/congestion, signalling the caller to
+// seamlessly resume from the current position at a lower SBC bitpool tier.
+var ErrBTBackpressure = errors.New("bluetooth link congested; stepping down bitrate")
+
+// sbcProfileForTier computes a target SBC bitpool (strictly <= negotiated maxBitpool),
+// corresponding FFmpeg -b:a bitrate (bps), and L2CAP MTU cap for the given RF quality tier.
+// All tiers keep bitrate >= 180 kbps so FFmpeg's libavcodec/sbcenc.c stays in
+// SBC_MODE_STEREO / 16 blocks / 8 subbands / Loudness matching A2DP negotiation:
 //
-//	bitpool = (((bit_rate * 128) / sample_rate) - 96 + 8) / 16
-//
-// Setting bit_rate = (96 + 16*bp) * sample_rate / 128 guarantees the encoded bitpool
-// never exceeds bp (unlike a hardcoded 328k at 44.1 kHz, which rounds up to bitpool 54 > 53).
-func sbcBitrateForConfig(sampleRate, maxBitpool int) (bitpool int, bitrate int) {
+//	tier 0 (LQ >= 180): High Quality (48k bp=48 ~324k / 44.1k bp=51 ~314k), 2-DH5 MTU 672
+//	tier 1 (LQ >= 100): Moderate RF  (48k bp=34 ~240k / 44.1k bp=36 ~231k), 2-DH3 MTU 360
+//	tier 2 (LQ <  100): Weak RF      (48k bp=24 ~180k / 44.1k bp=27 ~182k), 2-DH3 MTU 340
+func sbcProfileForTier(sampleRate, maxBitpool, tier int) (bitpool int, bitrate int, mtuCap int) {
 	if sampleRate <= 0 {
 		sampleRate = 44100
 	}
-	// A2DP Spec v1.3 Table 4.7 recommended High Quality bitpool ceilings:
-	// 53 for 44.1 kHz (~325 kbps), 51 for 48 kHz (~342 kbps).
-	capBP := 53
-	if sampleRate >= 48000 {
-		capBP = 51
+	var capBP int
+	switch {
+	case tier >= 2:
+		mtuCap = 340 // fits 2-DH3 (3-slot EDR packet, max 367B) for high survival under 2.4GHz interference
+		if sampleRate >= 48000 {
+			capBP = 24 // 180,000 bps (Stereo, frameLen=60B)
+		} else {
+			capBP = 27 // 181,912 bps (Stereo, frameLen=66B)
+		}
+	case tier == 1:
+		mtuCap = 360 // fits 2-DH3 (3-slot EDR packet)
+		if sampleRate >= 48000 {
+			capBP = 34 // 240,000 bps (Stereo, frameLen=80B)
+		} else {
+			capBP = 36 // 231,525 bps (Stereo, frameLen=84B)
+		}
+	default:
+		mtuCap = maxL2CAPMTU
+		if sampleRate >= 48000 {
+			capBP = 48 // 324,000 bps (Stereo, frameLen=108B)
+		} else {
+			capBP = 51 // 314,212 bps (Stereo, frameLen=114B)
+		}
 	}
 	bp := maxBitpool
 	if bp <= 0 || bp > capBP {
@@ -96,20 +119,96 @@ func sbcBitrateForConfig(sampleRate, maxBitpool int) (bitpool int, bitrate int) 
 	}
 	frameBits := 96 + 16*bp
 	bitrate = (frameBits * sampleRate) / 128
-	return bp, bitrate
+	return bp, bitrate, mtuCap
+}
+
+// sbcBitrateForConfig computes the default (tier 0) SBC bitpool and FFmpeg bitrate.
+func sbcBitrateForConfig(sampleRate, maxBitpool int) (bitpool int, bitrate int) {
+	bp, bps, _ := sbcProfileForTier(sampleRate, maxBitpool, 0)
+	return bp, bps
+}
+
+// readBTLinkQuality queries the BlueZ/HCI Link Quality (0..255) for mac, or returns -1 if unavailable.
+func readBTLinkQuality(mac string) int {
+	if mac == "" {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "hcitool", "lq", mac).Output()
+	if err != nil {
+		return -1
+	}
+	for _, field := range strings.Fields(string(out)) {
+		if n, err := strconv.Atoi(field); err == nil && n >= 0 && n <= 255 {
+			return n
+		}
+	}
+	return -1
 }
 
 // Streamer acquires the BlueZ MediaTransport1 socket and streams ffmpeg SBC frames wrapped in RTP.
 type Streamer struct {
-	ep         *Endpoint
-	playMu     sync.Mutex
-	mu         sync.Mutex
-	cancel     context.CancelFunc
-	done       chan struct{}
-	streaming  bool
-	elapsedSec atomic.Int64
-	playSeq    atomic.Uint64
-	startCh    chan struct{}
+	ep             *Endpoint
+	playMu         sync.Mutex
+	mu             sync.Mutex
+	cancel         context.CancelFunc
+	done           chan struct{}
+	streaming      bool
+	elapsedSec     atomic.Int64
+	playSeq        atomic.Uint64
+	startCh        chan struct{}
+	btTier         int
+	lastCongestion time.Time
+}
+
+func (s *Streamer) selectQualityTier(mac string) (tier int, lq int) {
+	lq = readBTLinkQuality(mac)
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if lq >= 0 {
+		switch {
+		case lq < 100:
+			s.btTier = 2
+			s.lastCongestion = now
+		case lq < 180:
+			if s.btTier < 1 {
+				s.btTier = 1
+			} else if s.btTier > 1 && now.Sub(s.lastCongestion) > 45*time.Second {
+				s.btTier = 1
+			}
+			s.lastCongestion = now
+		default:
+			if s.btTier > 0 && now.Sub(s.lastCongestion) > 60*time.Second {
+				s.btTier--
+				s.lastCongestion = now
+			}
+		}
+	} else if s.btTier > 0 && now.Sub(s.lastCongestion) > 90*time.Second {
+		s.btTier--
+		s.lastCongestion = now
+	}
+	return s.btTier, lq
+}
+
+func (s *Streamer) stepDownQualityTier(currentTier int, mac string) (nextTier int, lq int) {
+	lq = readBTLinkQuality(mac)
+	nextTier = currentTier + 1
+	if lq >= 0 && lq < 100 && nextTier < 2 {
+		nextTier = 2
+	}
+	if nextTier > 2 {
+		nextTier = 2
+	}
+	s.mu.Lock()
+	if nextTier > s.btTier {
+		s.btTier = nextTier
+	}
+	s.lastCongestion = time.Now()
+	s.mu.Unlock()
+	return nextTier, lq
 }
 
 func NewStreamer(ep *Endpoint) *Streamer {
@@ -310,7 +409,8 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 	}
 
 	volGain := float64(volume) / 100.0 * musicHeadroom
-	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
+	tier, lq := s.selectQualityTier(s.ep.deviceMACAddr())
+	_, bitrate, mtuCap := sbcProfileForTier(sampleRate, maxBitpool, tier)
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-i", "pipe:0",
@@ -322,7 +422,7 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 		"-b:a", strconv.Itoa(bitrate),
 		"pipe:1",
 	}
-	return s.streamFFmpegWithContext(ctx, args, resp.Body)
+	return s.streamFFmpegWithContext(ctx, args, resp.Body, tier, lq, mtuCap, true)
 }
 
 func (s *Streamer) clearStreaming(done chan struct{}) {
@@ -355,11 +455,11 @@ func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
 		s.clearStreaming(done)
 	}()
 
-	_, err := s.streamFFmpegWithContext(ctx, ffmpegArgs, nil)
+	_, err := s.streamFFmpegWithContext(ctx, ffmpegArgs, nil, 0, -1, maxL2CAPMTU, false)
 	return err
 }
 
-func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []string, stdin io.Reader) (bool, error) {
+func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []string, stdin io.Reader, tier, initLQ, mtuCap int, adaptive bool) (bool, error) {
 	conn, tPath, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
 	if err != nil {
 		return false, err
@@ -434,9 +534,12 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 		_ = cmd.Wait()
 	}()
 
+	if mtuCap < 128 || mtuCap > maxL2CAPMTU {
+		mtuCap = maxL2CAPMTU
+	}
 	mtu := int(writeMTU)
-	if mtu < 128 || mtu > maxL2CAPMTU {
-		mtu = maxL2CAPMTU
+	if mtu < 128 || mtu > mtuCap {
+		mtu = mtuCap
 	}
 	maxPayload := mtu - rtpHeaderSize - sbcPayloadHdr
 
@@ -493,16 +596,20 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 	}
 
 	var (
-		seq           uint16 = 1
-		rtpTimestamp  uint32
-		totalSamples  int64
-		startTime     time.Time
-		lastWriteTime time.Time
-		pacingStarted bool
-		loggedHeader  bool
-		pktFrames     = make([]byte, 0, maxPayload)
-		frameCount    int
-		pktSamples    uint32
+		seq              uint16 = 1
+		rtpTimestamp     uint32
+		totalSamples     int64
+		startTime        time.Time
+		lastWriteTime    time.Time
+		pacingStarted    bool
+		loggedHeader     bool
+		winStart         time.Time
+		winStartSamples  int64
+		winWriteBlocked  time.Duration
+		consecSlowWins   int
+		pktFrames        = make([]byte, 0, maxPayload)
+		frameCount       int
+		pktSamples       uint32
 	)
 
 	flushPacket := func() error {
@@ -533,6 +640,7 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 		now := time.Now()
 		if !pacingStarted {
 			startTime = now
+			winStart = now
 			pacingStarted = true
 		} else {
 			elapsedAudio := time.Duration(totalSamples) * time.Second / time.Duration(sampleRate)
@@ -552,10 +660,13 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 			}
 		}
 
+		writeStart := time.Now()
 		if err := writeL2CAPPacket(streamCtx, rawFD, raw); err != nil {
 			return fmt.Errorf("write A2DP socket: %w", err)
 		}
-		lastWriteTime = time.Now()
+		writeEnd := time.Now()
+		lastWriteTime = writeEnd
+		winWriteBlocked += writeEnd.Sub(writeStart)
 		if seq == 1 {
 			s.notifyPlaybackStarted()
 		}
@@ -567,6 +678,29 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 		pktFrames = pktFrames[:0]
 		frameCount = 0
 		pktSamples = 0
+
+		// Monitor Bluetooth L2CAP write backpressure in 1s windows: if BT writes block
+		// so heavily that audio slips below 0.85x real-time for 3 consecutive seconds,
+		// step down to a lower SBC bitpool + 2-DH3 MTU tier to stop stuttering.
+		if adaptive && tier < 2 {
+			if wallDelta := writeEnd.Sub(winStart); wallDelta >= time.Second {
+				audioDelta := time.Duration(totalSamples-winStartSamples) * time.Second / time.Duration(sampleRate)
+				if audioDelta < wallDelta*85/100 && winWriteBlocked > wallDelta*45/100 {
+					consecSlowWins++
+					if consecSlowWins >= 3 {
+						nextTier, curLQ := s.stepDownQualityTier(tier, s.ep.deviceMACAddr())
+						log.Printf("a2dp: BT backpressure (audio=%.2fs in %.2fs, writeBlocked=%.2fs, lq=%d); stepping down tier %d -> %d",
+							audioDelta.Seconds(), wallDelta.Seconds(), winWriteBlocked.Seconds(), curLQ, tier, nextTier)
+						return ErrBTBackpressure
+					}
+				} else {
+					consecSlowWins = 0
+				}
+				winStart = writeEnd
+				winStartSamples = totalSamples
+				winWriteBlocked = 0
+			}
+		}
 		return nil
 	}
 
@@ -599,8 +733,8 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 		}
 		if !loggedHeader {
 			loggedHeader = true
-			log.Printf("a2dp: stream started mtu=%d(writeMTU=%d) rate=%d mode=%s blocks=%d subbands=%d bitpool=%d(max=%d) frameLen=%d",
-				mtu, writeMTU, f.sampleRate, sbcModeName(f.mode), f.blocks, f.subbands, f.bitpool, maxBitpool, len(f.data))
+			log.Printf("a2dp: stream started tier=%d lq=%d mtu=%d(writeMTU=%d) rate=%d mode=%s blocks=%d subbands=%d bitpool=%d(max=%d) frameLen=%d",
+				tier, initLQ, mtu, writeMTU, f.sampleRate, sbcModeName(f.mode), f.blocks, f.subbands, f.bitpool, maxBitpool, len(f.data))
 		}
 
 		if frameCount > 0 && (len(pktFrames)+len(f.data) > maxPayload || frameCount >= maxSBCFramesPkt) {

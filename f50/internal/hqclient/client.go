@@ -3,6 +3,7 @@ package hqclient
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log"
@@ -549,10 +550,14 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 
 	go func() {
 		const maxAttempts = 3
+		const maxBackpressureSwitches = 2
 		var completed bool
 		var err error
-		for attempt := 1; attempt <= maxAttempts; attempt++ {
-			completed, err = c.ep.PlayHTTPStream(fullURL, cfg.Token)
+		curStartSec := startSec
+		curURL := fullURL
+		backpressureSwitches := 0
+		for attempt := 1; attempt <= maxAttempts; {
+			completed, err = c.ep.PlayHTTPStream(curURL, cfg.Token)
 			c.mu.Lock()
 			stillMine := c.playGen == myGen
 			c.mu.Unlock()
@@ -562,10 +567,25 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 			if err == nil || isA2DPUnavailableErr(err) {
 				break
 			}
+			if errors.Is(err, a2dp.ErrBTBackpressure) && backpressureSwitches < maxBackpressureSwitches {
+				backpressureSwitches++
+				resumeSec := curStartSec + c.ep.ElapsedSec()
+				curStartSec = resumeSec
+				curURL = resolveStreamURL(cfg.ServerURL, streamPath, resumeSec)
+				c.mu.Lock()
+				if c.playGen == myGen {
+					c.basePos = resumeSec
+				}
+				c.mu.Unlock()
+				log.Printf("hqclient: BT congestion on %s at %ds; seamlessly resuming at lower SBC tier (%d/%d)",
+					trackID, resumeSec, backpressureSwitches, maxBackpressureSwitches)
+				continue
+			}
 			log.Printf("hqclient: playback attempt %d/%d failed for %s: %v", attempt, maxAttempts, trackID, err)
 			if attempt < maxAttempts {
 				time.Sleep(1500 * time.Millisecond)
 			}
+			attempt++
 		}
 
 		c.mu.Lock()

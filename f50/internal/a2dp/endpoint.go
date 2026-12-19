@@ -3,6 +3,7 @@ package a2dp
 import (
 	"fmt"
 	"log"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -295,6 +296,7 @@ func (ep *Endpoint) SetConfiguration(transport dbus.ObjectPath, properties map[s
 	ep.mu.Unlock()
 
 	log.Printf("a2dp: SetConfiguration transport=%s device=%s cfg=%s rate=%d maxBitpool=%d", transport, devMAC, cfgHex, sampleRate, maxBitpool)
+	go optimizeBTRadio(true)
 	if onConn != nil {
 		go onConn(devMAC)
 	}
@@ -312,6 +314,7 @@ func (ep *Endpoint) ClearConfiguration(transport dbus.ObjectPath) *dbus.Error {
 		ep.deviceMAC = ""
 	}
 	ep.mu.Unlock()
+	go optimizeBTRadio(false)
 	return nil
 }
 
@@ -409,6 +412,23 @@ func (ep *Endpoint) transportInfo() (*dbus.Conn, dbus.ObjectPath, int, int, int,
 		return nil, "", 0, 0, 0, fmt.Errorf("no A2DP audio device connected")
 	}
 	return ep.conn, ep.transportPath, ep.sampleRate, ep.maxBitpool, ep.volume, nil
+}
+
+func (ep *Endpoint) deviceMACAddr() string {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	return ep.deviceMAC
+}
+
+// optimizeBTRadio reduces 2.4 GHz radio overhead while A2DP is connected:
+// disables continuous Inquiry Scan (ISCAN) and ACL SNIFF low-power intervals.
+func optimizeBTRadio(connected bool) {
+	if connected {
+		_ = exec.Command("hciconfig", "hci0", "pscan").Run()
+		_ = exec.Command("hciconfig", "hci0", "lp", "rswitch").Run()
+	} else {
+		_ = exec.Command("hciconfig", "hci0", "piscan").Run()
+	}
 }
 
 func extractMACFromPath(p string) string {
