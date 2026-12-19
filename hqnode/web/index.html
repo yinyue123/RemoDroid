@@ -288,10 +288,11 @@
       background 0.25s ease;
   }
   .lyric-line:hover { color: rgba(241, 245, 249, 0.85); background: rgba(255,255,255,0.04); }
-  .lyric-line.near { color: rgba(226, 232, 240, 0.65); transform: scale(0.99); }
+  .lyric-line.near-2 { color: rgba(203, 213, 225, 0.56); transform: scale(1.04); padding: 11px 14px; }
+  .lyric-line.near-1 { color: rgba(226, 232, 240, 0.78); font-weight: 600; transform: scale(1.12); padding: 12px 14px; }
   .lyric-line.active {
     color: #fff; font-weight: 800; padding: 16px 14px;
-    transform: scale(1.26);
+    transform: scale(1.28);
     text-shadow: 0 0 26px rgba(255, 255, 255, 0.35), 0 2px 14px rgba(239, 68, 68, 0.28);
     background: transparent;
   }
@@ -324,7 +325,9 @@
     .track .dur { display: none; }
     .lyrics-body { padding: 6vh 12px 45vh; }
     .lyric-line { font-size: 16px; padding: 9px 10px; }
-    .lyric-line.active { transform: scale(1.20); padding: 14px 10px; }
+    .lyric-line.near-2 { transform: scale(1.03); padding: 10px 10px; }
+    .lyric-line.near-1 { transform: scale(1.10); padding: 11px 10px; }
+    .lyric-line.active { transform: scale(1.22); padding: 14px 10px; }
   }
 </style>
 </head>
@@ -1889,15 +1892,19 @@ function updateActiveLyricLine(forceScroll) {
   }
   if (activeIdx === lastActiveLyricIdx && !forceScroll) return;
   const body = $('lyrics-body');
-  body.querySelectorAll('.lyric-line.active, .lyric-line.near').forEach(el => {
-    el.classList.remove('active', 'near');
+  body.querySelectorAll('.lyric-line.active, .lyric-line.near-1, .lyric-line.near-2').forEach(el => {
+    el.classList.remove('active', 'near-1', 'near-2');
   });
   lastActiveLyricIdx = activeIdx;
   if (activeIdx >= 0) {
-    const prevNear = body.querySelector(`.lyric-line[data-idx="${activeIdx - 1}"]`);
-    if (prevNear) prevNear.classList.add('near');
-    const nextNear = body.querySelector(`.lyric-line[data-idx="${activeIdx + 1}"]`);
-    if (nextNear) nextNear.classList.add('near');
+    [-2, 2].forEach(d => {
+      const el = body.querySelector(`.lyric-line[data-idx="${activeIdx + d}"]`);
+      if (el) el.classList.add('near-2');
+    });
+    [-1, 1].forEach(d => {
+      const el = body.querySelector(`.lyric-line[data-idx="${activeIdx + d}"]`);
+      if (el) el.classList.add('near-1');
+    });
     const curEl = body.querySelector(`.lyric-line[data-idx="${activeIdx}"]`);
     if (curEl) {
       curEl.classList.add('active');
