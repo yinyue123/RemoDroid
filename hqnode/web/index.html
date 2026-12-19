@@ -168,6 +168,11 @@
     font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: var(--muted);
   }
   .pill.online { background: rgba(34,197,94,0.16); color: var(--green); }
+  .lock-btn {
+    width: 30px; height: 30px; padding: 0; border-radius: 8px;
+    display: none; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .lock-btn.active { border-color: #22c55e; color: #4ade80; background: #13281d; }
   .progress-row { display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
   input[type=range] { accent-color: var(--accent); cursor: pointer; }
   #seek-bar { flex: 1; }
@@ -478,6 +483,9 @@
 
       <div class="target-box">
         <span id="f50-pill" class="pill">F50 Offline</span>
+        <button id="btn-lock-remote" class="btn sm lock-btn" title="Lock Screen Remote (iOS/Mobile)" aria-label="Lock Screen Remote">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        </button>
         <select id="target-select" style="padding:6px 10px;font-size:12px;">
           <option value="web">This Browser</option>
         </select>
@@ -503,10 +511,12 @@
 </div>
 
 <audio id="audio-el" preload="auto"></audio>
+<audio id="remote-audio-el" preload="auto" loop playsinline x-webkit-airplay="deny"></audio>
 
 <script>
 const $ = id => document.getElementById(id);
 const audio = $('audio-el');
+const remoteAudio = $('remote-audio-el');
 
 let state = { target: 'web', queue: [], index: -1, status: 'idle', position: 0, volume: 80, devices: [] };
 let currentTrackLoaded = '';
@@ -514,7 +524,157 @@ let likedTracks = [];
 let currentPlaylistTracks = [];
 let seeking = false;
 let ws = null;
+let lockRemoteEnabled = true;
+try { lockRemoteEnabled = localStorage.getItem('hqnode_lock_remote') !== '0'; } catch {}
+let silentWavURL = '';
+let lastMediaMetaKey = '';
 let viewState = { tab: 'home', lib: 'all', yt: 'home', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
+
+function getSilentWavURL() {
+  if (silentWavURL) return silentWavURL;
+  const sampleRate = 8000;
+  const numSamples = sampleRate * 10; // 10s silent WAV (>=5s needed for iOS Safari Lock Screen MediaSession)
+  const buf = new ArrayBuffer(44 + numSamples);
+  const view = new DataView(buf);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples, true);
+  new Uint8Array(buf, 44).fill(128);
+  silentWavURL = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  return silentWavURL;
+}
+
+function primeRemoteAudio() {
+  if (!lockRemoteEnabled || state.target === 'web') return;
+  const url = getSilentWavURL();
+  if (remoteAudio.getAttribute('src') !== url) {
+    remoteAudio.src = url;
+  }
+  remoteAudio.volume = 1.0;
+  remoteAudio.play().catch(() => {});
+}
+
+function releaseRemoteAudio() {
+  if (!remoteAudio.paused) remoteAudio.pause();
+  if (remoteAudio.hasAttribute('src')) {
+    remoteAudio.removeAttribute('src');
+    remoteAudio.load();
+  }
+}
+
+function syncRemoteAudio(cur) {
+  const btn = $('btn-lock-remote');
+  const isRemote = state.target !== 'web';
+  if (btn) {
+    btn.style.display = isRemote ? 'inline-flex' : 'none';
+    btn.classList.toggle('active', lockRemoteEnabled);
+    btn.title = lockRemoteEnabled ? 'Lock Screen Remote: ON (click to disable)' : 'Lock Screen Remote: OFF (click to enable)';
+  }
+  if (!isRemote || !lockRemoteEnabled) {
+    releaseRemoteAudio();
+    return;
+  }
+  if (!cur || state.status === 'idle') {
+    if (!remoteAudio.paused) remoteAudio.pause();
+    return;
+  }
+  const url = getSilentWavURL();
+  if (remoteAudio.getAttribute('src') !== url) {
+    remoteAudio.src = url;
+  }
+  remoteAudio.volume = 1.0;
+  if (state.status === 'playing') {
+    if (remoteAudio.paused) remoteAudio.play().catch(() => {});
+  } else if (!remoteAudio.paused) {
+    remoteAudio.pause();
+  }
+}
+
+function updateMediaSession(cur) {
+  if (!('mediaSession' in navigator)) return;
+  const isRemote = state.target !== 'web';
+  if (!cur || state.status === 'idle' || (isRemote && !lockRemoteEnabled)) {
+    navigator.mediaSession.playbackState = 'none';
+    return;
+  }
+  const artPath = cur.thumbnail ? imgProxy(cur.thumbnail) : '/icon-512.png';
+  let artAbs = artPath;
+  try { artAbs = new URL(artPath, location.origin).href; } catch {}
+  const metaKey = `${cur.id}|${cur.title}|${cur.artist || ''}|${cur.album || ''}|${artAbs}`;
+  if (metaKey !== lastMediaMetaKey) {
+    lastMediaMetaKey = metaKey;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: cur.title || 'HQNode',
+        artist: cur.artist || 'YouTube Music',
+        album: cur.album || (isRemote ? 'F50-Audio' : 'HQNode'),
+        artwork: [{ src: artAbs, sizes: '512x512', type: 'image/jpeg' }]
+      });
+    } catch {}
+  }
+  const isPlaying = state.status === 'playing';
+  navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+  if (typeof navigator.mediaSession.setPositionState === 'function') {
+    const dur = isRemote ? (cur.duration || 0) : (isFinite(audio.duration) ? audio.duration : (cur.duration || 0));
+    const pos = isRemote ? (state.position || 0) : (audio.currentTime || 0);
+    if (dur > 0) {
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: dur,
+          playbackRate: isPlaying ? 1 : 0,
+          position: Math.max(0, Math.min(dur, pos))
+        });
+      } catch {}
+    }
+  }
+}
+
+function initMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  const sendCmd = (action, value) =>
+    api('/api/player/command', { method: 'POST', body: JSON.stringify(value !== undefined ? { action, value } : { action }) }).catch(() => {});
+  const bind = (action, fn) => { try { navigator.mediaSession.setActionHandler(action, fn); } catch {} };
+  bind('play', () => {
+    if (state.target !== 'web' && lockRemoteEnabled) primeRemoteAudio();
+    sendCmd('resume');
+  });
+  bind('pause', () => {
+    if (state.target !== 'web' && !remoteAudio.paused) remoteAudio.pause();
+    sendCmd('pause');
+  });
+  bind('stop', () => {
+    if (state.target !== 'web' && !remoteAudio.paused) remoteAudio.pause();
+    sendCmd('pause');
+  });
+  bind('nexttrack', () => {
+    if (state.target !== 'web' && lockRemoteEnabled) primeRemoteAudio();
+    sendCmd('next');
+  });
+  bind('previoustrack', () => {
+    if (state.target !== 'web' && lockRemoteEnabled) primeRemoteAudio();
+    sendCmd('prev');
+  });
+  bind('seekto', details => {
+    if (!details || typeof details.seekTime !== 'number') return;
+    const pos = Math.max(0, Math.floor(details.seekTime));
+    if (state.target === 'web') {
+      if (isFinite(audio.duration)) audio.currentTime = pos;
+    } else {
+      sendCmd('seek', pos);
+    }
+  });
+}
 
 function saveViewState(patch) {
   Object.assign(viewState, patch || {});
@@ -632,7 +792,7 @@ function renderTrackList(container, tracks, onPlay) {
     };
     actions.appendChild(addBtn);
     row.append(img, meta, dur, actions);
-    row.onclick = () => onPlay(idx);
+    row.onclick = () => { primeRemoteAudio(); onPlay(idx); };
     container.appendChild(row);
   });
 }
@@ -723,7 +883,11 @@ function syncAudioWithState() {
     if (!audio.paused) audio.pause();
   }
 
+  syncRemoteAudio(cur);
+  updateMediaSession(cur);
+
   renderTrackList($('queue-list'), state.queue, idx => {
+    primeRemoteAudio();
     api('/api/player/play', { method: 'POST', body: JSON.stringify({ index: idx, position: 0 }) }).catch(e => showNotice(e.message, true));
   });
 }
@@ -745,12 +909,39 @@ audio.addEventListener('ended', () => {
 });
 
 // Controls
+$('btn-lock-remote').onclick = () => {
+  lockRemoteEnabled = !lockRemoteEnabled;
+  try { localStorage.setItem('hqnode_lock_remote', lockRemoteEnabled ? '1' : '0'); } catch {}
+  const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
+  if (lockRemoteEnabled && state.target !== 'web') {
+    const url = getSilentWavURL();
+    remoteAudio.src = url;
+    remoteAudio.volume = 1.0;
+    remoteAudio.play().then(() => {
+      if (state.status !== 'playing') remoteAudio.pause();
+      updateMediaSession(cur);
+    }).catch(() => {});
+    showNotice('Lock screen controls enabled');
+  } else {
+    releaseRemoteAudio();
+    updateMediaSession(cur);
+    showNotice('Lock screen controls disabled');
+  }
+  syncRemoteAudio(cur);
+};
 $('btn-play').onclick = () => {
   const act = state.status === 'playing' ? 'pause' : 'resume';
+  if (act === 'resume') primeRemoteAudio();
   api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: act }) }).catch(e => showNotice(e.message, true));
 };
-$('btn-next').onclick = () => api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'next' }) }).catch(e => showNotice(e.message, true));
-$('btn-prev').onclick = () => api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'prev' }) }).catch(e => showNotice(e.message, true));
+$('btn-next').onclick = () => {
+  primeRemoteAudio();
+  api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'next' }) }).catch(e => showNotice(e.message, true));
+};
+$('btn-prev').onclick = () => {
+  primeRemoteAudio();
+  api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'prev' }) }).catch(e => showNotice(e.message, true));
+};
 $('target-select').onchange = e => {
   api('/api/player/target', { method: 'POST', body: JSON.stringify({ target: e.target.value }) })
     .then(st => { state = st; syncAudioWithState(); })
@@ -943,6 +1134,7 @@ function renderShelves(container, sections, sourceTab) {
       card.querySelector('.cnt').textContent = it.subtitle || (it.kind === 'artist' ? 'Artist' : '');
       card.onclick = () => {
         if (it.kind === 'track') {
+          primeRemoteAudio();
           const idx = Math.max(0, shelfTracks.findIndex(t => t.id === it.id));
           api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: shelfTracks, index: idx }) })
             .catch(e => showNotice(e.message, true));
@@ -1376,6 +1568,7 @@ function renderYouTubeHomeGrid(tracks) {
     card.querySelector('.title').textContent = t.title;
     card.querySelector('.cnt').textContent = t.artist || 'YouTube';
     card.onclick = () => {
+      primeRemoteAudio();
       api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentYTTracks, index: idx }) })
         .catch(e => showNotice(e.message, true));
     };
@@ -1485,6 +1678,7 @@ $('yt-refresh').onclick = () => {
 };
 $('yt-play-all').onclick = () => {
   if (!currentYTTracks.length) return;
+  primeRemoteAudio();
   api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentYTTracks, index: 0 }) });
 };
 function loadPlaylists() { loadLibrary(currentLibTab); }
@@ -1508,6 +1702,7 @@ $('pl-back').onclick = () => {
 };
 $('pl-play-all').onclick = () => {
   if (!currentPlaylistTracks.length) return;
+  primeRemoteAudio();
   api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentPlaylistTracks, index: 0 }) });
 };
 
@@ -1819,6 +2014,7 @@ function connectWS() {
 }
 
 function initApp() {
+  initMediaSession();
   loadViewState();
   api('/api/state').then(st => {
     state = st;
