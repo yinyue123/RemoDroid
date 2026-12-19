@@ -250,6 +250,38 @@
   .mood-chip:hover { background: var(--panel-hover); }
   .mood-chip.active { background: #fff; color: #0d0f12; border-color: #fff; font-weight: 600; }
 
+  .queue-tabs {
+    display: flex; align-items: center; gap: 22px; border-bottom: 1px solid var(--border);
+    margin-bottom: 14px;
+  }
+  .queue-tab {
+    background: transparent; border: none; border-bottom: 2px solid transparent;
+    color: var(--muted); padding: 10px 4px; font-size: 13px; font-weight: 700;
+    letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer;
+    transition: color 0.15s, border-color 0.15s;
+  }
+  .queue-tab:hover { color: var(--text); }
+  .queue-tab.active { color: #fff; border-bottom-color: #fff; }
+  .lyrics-header {
+    display: flex; align-items: center; gap: 12px; margin-bottom: 18px;
+    padding-bottom: 12px; border-bottom: 1px solid var(--border);
+  }
+  .lyrics-header img { width: 48px; height: 48px; border-radius: 6px; object-fit: cover; background: #222; flex-shrink: 0; }
+  .lyrics-body { max-width: 720px; padding: 4px 2px 36px; }
+  .lyrics-plain {
+    font-size: 18px; line-height: 1.85; color: #f1f5f9; white-space: pre-wrap;
+    word-break: break-word; letter-spacing: 0.01em;
+  }
+  .lyric-line {
+    font-size: 19px; line-height: 1.65; color: #7e8796; padding: 6px 8px;
+    margin: 2px -8px; border-radius: 8px; cursor: pointer;
+    transition: color 0.18s, background 0.18s, transform 0.18s;
+  }
+  .lyric-line:hover { color: #cbd5e1; background: rgba(255,255,255,0.04); }
+  .lyric-line.active { color: #fff; font-weight: 700; background: rgba(255,255,255,0.06); }
+  .lyrics-source { margin-top: 22px; font-size: 12px; color: var(--muted); }
+  .now-playing { cursor: pointer; }
+
   @media (max-width: 640px) {
     body { padding-bottom: calc(146px + env(safe-area-inset-bottom)); }
     header { padding: calc(8px + env(safe-area-inset-top)) 10px 8px 10px; gap: 6px; }
@@ -391,14 +423,33 @@
   </section>
 
   <section id="tab-queue" style="display:none;">
-    <div class="row" style="justify-content:space-between;">
-      <strong>Playback Queue</strong>
-      <div class="row" style="margin:0;">
-        <button id="queue-radio" class="btn">Load Similar Radio</button>
-        <button id="queue-clear" class="btn">Clear Queue</button>
+    <div class="queue-tabs">
+      <button class="queue-tab active" data-qtab="upnext">Up Next</button>
+      <button class="queue-tab" data-qtab="lyrics">Lyrics</button>
+    </div>
+    <div id="queue-upnext-pane">
+      <div class="row" style="justify-content:space-between;">
+        <strong>Playback Queue</strong>
+        <div class="row" style="margin:0;">
+          <button id="queue-radio" class="btn">Load Similar Radio</button>
+          <button id="queue-clear" class="btn">Clear Queue</button>
+        </div>
+      </div>
+      <div id="queue-list" class="track-list"></div>
+    </div>
+    <div id="queue-lyrics-pane" style="display:none;">
+      <div class="lyrics-header" id="lyrics-header" style="display:none;">
+        <img id="lyrics-img" src="" alt="">
+        <div style="flex:1;min-width:0;">
+          <div id="lyrics-title" style="font-size:15px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+          <div id="lyrics-artist" class="muted" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;"></div>
+        </div>
+        <button id="lyrics-refresh" class="btn sm">Refresh</button>
+      </div>
+      <div id="lyrics-body" class="lyrics-body">
+        <div class="muted">Play a song to view lyrics.</div>
       </div>
     </div>
-    <div id="queue-list" class="track-list"></div>
   </section>
 
   <section id="tab-gemini" style="display:none;">
@@ -467,7 +518,7 @@
 <div class="player-bar">
   <div class="player-inner">
     <div class="player-top">
-      <div class="now-playing">
+      <div class="now-playing" id="now-playing-trigger" title="Click to view lyrics">
         <img id="np-img" src="" alt="" style="visibility:hidden;">
         <div class="np-text">
           <div id="np-title" class="np-title">Nothing playing</div>
@@ -528,7 +579,16 @@ let lockRemoteEnabled = true;
 try { lockRemoteEnabled = localStorage.getItem('hqnode_lock_remote') !== '0'; } catch {}
 let silentWavURL = '';
 let lastMediaMetaKey = '';
-let viewState = { tab: 'home', lib: 'all', yt: 'home', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
+let currentQueueSubtab = 'upnext';
+let lyricsCache = {}; // videoId -> LyricsData
+let lyricsLoadedID = '';
+let lyricsLoadGen = 0;
+let currentLyricsData = null;
+let lastActiveLyricIdx = -1;
+let userLyricsScrollAt = 0;
+let remotePosBase = 0;
+let remotePosAt = 0;
+let viewState = { tab: 'home', lib: 'all', yt: 'home', qtab: 'upnext', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
 
 function getSilentWavURL() {
   if (silentWavURL) return silentWavURL;
@@ -883,8 +943,13 @@ function syncAudioWithState() {
     if (!audio.paused) audio.pause();
   }
 
+  if (state.target !== 'web') {
+    remotePosBase = state.position || 0;
+    remotePosAt = Date.now();
+  }
   syncRemoteAudio(cur);
   updateMediaSession(cur);
+  syncLyricsWithCurrentTrack(cur);
 
   renderTrackList($('queue-list'), state.queue, idx => {
     primeRemoteAudio();
@@ -1708,6 +1773,176 @@ $('pl-play-all').onclick = () => {
 
 // Queue buttons
 $('queue-clear').onclick = () => api('/api/queue/clear', { method: 'POST' }).catch(() => {});
+
+// Lyrics view (Up Next | Lyrics)
+function currentPlaybackPosMs() {
+  if (state.target === 'web') {
+    return Math.max(0, Math.floor((audio.currentTime || 0) * 1000));
+  }
+  let posSec = remotePosBase || 0;
+  if (state.status === 'playing' && remotePosAt > 0) {
+    posSec += Math.min(3, (Date.now() - remotePosAt) / 1000);
+  }
+  return Math.max(0, Math.floor(posSec * 1000));
+}
+
+function setQueueSubtab(sub, fromRestore) {
+  currentQueueSubtab = (sub === 'lyrics') ? 'lyrics' : 'upnext';
+  document.querySelectorAll('.queue-tab').forEach(b => b.classList.toggle('active', b.dataset.qtab === currentQueueSubtab));
+  $('queue-upnext-pane').style.display = currentQueueSubtab === 'upnext' ? 'block' : 'none';
+  $('queue-lyrics-pane').style.display = currentQueueSubtab === 'lyrics' ? 'block' : 'none';
+  if (!fromRestore) saveViewState({ qtab: currentQueueSubtab });
+  if (currentQueueSubtab === 'lyrics') {
+    const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
+    syncLyricsWithCurrentTrack(cur, false);
+  }
+}
+
+document.querySelectorAll('.queue-tab').forEach(btn => {
+  btn.onclick = () => setQueueSubtab(btn.dataset.qtab, false);
+});
+
+$('now-playing-trigger').onclick = () => {
+  if (viewState.tab === 'queue' && currentQueueSubtab === 'lyrics') return;
+  switchTab('queue', false);
+  setQueueSubtab('lyrics', false);
+};
+
+$('lyrics-refresh').onclick = () => {
+  const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
+  if (!cur) return;
+  delete lyricsCache[cur.id];
+  lyricsLoadedID = '';
+  syncLyricsWithCurrentTrack(cur, true);
+};
+
+window.addEventListener('scroll', () => {
+  if (viewState.tab === 'queue' && currentQueueSubtab === 'lyrics') {
+    userLyricsScrollAt = Date.now();
+  }
+}, { passive: true });
+
+function renderLyricsData(data) {
+  currentLyricsData = data;
+  lastActiveLyricIdx = -1;
+  const body = $('lyrics-body');
+  body.innerHTML = '';
+  if (!data || (!data.lyrics && !(data.lines && data.lines.length))) {
+    body.innerHTML = '<div class="muted" style="padding:18px 0;">No lyrics available for this track.</div>';
+    return;
+  }
+  if (data.has_timestamps && data.lines && data.lines.length) {
+    data.lines.forEach((ln, idx) => {
+      const div = document.createElement('div');
+      div.className = 'lyric-line';
+      div.dataset.idx = String(idx);
+      div.textContent = ln.text || '♪';
+      div.onclick = () => {
+        const sec = Math.max(0, Math.floor((ln.start_ms || 0) / 1000));
+        if (state.target === 'web') {
+          if (isFinite(audio.duration)) audio.currentTime = sec;
+        } else {
+          api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'seek', value: sec }) }).catch(() => {});
+        }
+      };
+      body.appendChild(div);
+    });
+    updateActiveLyricLine(true);
+  } else {
+    const pre = document.createElement('div');
+    pre.className = 'lyrics-plain';
+    pre.textContent = data.lyrics;
+    body.appendChild(pre);
+  }
+  if (data.source) {
+    const src = document.createElement('div');
+    src.className = 'lyrics-source';
+    src.textContent = data.source;
+    body.appendChild(src);
+  }
+}
+
+function updateActiveLyricLine(forceScroll) {
+  if (!currentLyricsData || !currentLyricsData.has_timestamps || !currentLyricsData.lines || !currentLyricsData.lines.length) return;
+  if ($('tab-queue').style.display === 'none' || currentQueueSubtab !== 'lyrics') return;
+  const posMs = currentPlaybackPosMs();
+  const lines = currentLyricsData.lines;
+  let activeIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (posMs >= (lines[i].start_ms || 0)) activeIdx = i;
+    else break;
+  }
+  if (activeIdx === lastActiveLyricIdx && !forceScroll) return;
+  const body = $('lyrics-body');
+  if (lastActiveLyricIdx >= 0) {
+    const prevEl = body.querySelector(`.lyric-line[data-idx="${lastActiveLyricIdx}"]`);
+    if (prevEl) prevEl.classList.remove('active');
+  }
+  lastActiveLyricIdx = activeIdx;
+  if (activeIdx >= 0) {
+    const curEl = body.querySelector(`.lyric-line[data-idx="${activeIdx}"]`);
+    if (curEl) {
+      curEl.classList.add('active');
+      if (forceScroll || Date.now() - userLyricsScrollAt > 4000) {
+        curEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  }
+}
+setInterval(() => updateActiveLyricLine(false), 250);
+
+async function syncLyricsWithCurrentTrack(cur, forceRefresh) {
+  if ($('tab-queue').style.display === 'none' || currentQueueSubtab !== 'lyrics') return;
+  if (!cur) {
+    $('lyrics-header').style.display = 'none';
+    $('lyrics-body').innerHTML = '<div class="muted" style="padding:18px 0;">Play a song to view lyrics.</div>';
+    currentLyricsData = null;
+    lyricsLoadedID = '';
+    return;
+  }
+  $('lyrics-header').style.display = 'flex';
+  $('lyrics-title').textContent = cur.title || '';
+  $('lyrics-artist').textContent = cur.artist || '';
+  const lImg = $('lyrics-img');
+  const prox = imgProxy(cur.thumbnail);
+  if (prox) {
+    if (lImg.dataset.src !== prox) { lImg.dataset.src = prox; lImg.src = prox; }
+    lImg.style.display = 'block';
+  } else {
+    lImg.style.display = 'none';
+  }
+
+  if (!forceRefresh && lyricsLoadedID === cur.id) {
+    updateActiveLyricLine(false);
+    return;
+  }
+  if (!forceRefresh && lyricsCache[cur.id]) {
+    lyricsLoadedID = cur.id;
+    renderLyricsData(lyricsCache[cur.id]);
+    return;
+  }
+
+  const gen = ++lyricsLoadGen;
+  lyricsLoadedID = cur.id;
+  currentLyricsData = null;
+  $('lyrics-body').innerHTML = '<div class="muted" style="padding:18px 0;">Loading lyrics...</div>';
+  try {
+    const qs = new URLSearchParams({
+      video_id: cur.id,
+      title: cur.title || '',
+      artist: cur.artist || '',
+    });
+    if (forceRefresh) qs.set('refresh', '1');
+    const data = await api('/api/lyrics?' + qs.toString());
+    if (gen !== lyricsLoadGen) return;
+    lyricsCache[cur.id] = data;
+    renderLyricsData(data);
+  } catch (e) {
+    if (gen !== lyricsLoadGen) return;
+    lyricsLoadedID = '';
+    $('lyrics-body').innerHTML = '<div class="muted" style="padding:18px 0;">Failed to load lyrics: ' + (e.message || e) + '</div>';
+  }
+}
 $('queue-radio').onclick = async () => {
   const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
   if (!cur) return showNotice('Play a song first to start a similar radio', true);
@@ -1824,6 +2059,9 @@ function switchTab(tab, fromRestore) {
     } else {
       loadLibrary(currentLibTab);
     }
+  } else if (tab === 'queue') {
+    if (fromRestore && viewState.qtab) currentQueueSubtab = viewState.qtab;
+    setQueueSubtab(currentQueueSubtab, fromRestore);
   } else if (tab === 'settings') {
     loadSettings();
   }

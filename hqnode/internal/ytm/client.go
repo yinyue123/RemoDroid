@@ -80,6 +80,20 @@ type ExploreData struct {
 	Moods    []MoodItem     `json:"moods"`
 }
 
+type LyricLine struct {
+	Text    string `json:"text"`
+	StartMs int    `json:"start_ms"`
+	EndMs   int    `json:"end_ms"`
+}
+
+type LyricsData struct {
+	VideoID       string      `json:"video_id"`
+	Lyrics        string      `json:"lyrics"`
+	Lines         []LyricLine `json:"lines"`
+	HasTimestamps bool        `json:"has_timestamps"`
+	Source        string      `json:"source,omitempty"`
+}
+
 type Client struct {
 	HelperPath  string
 	ConfigDir   string
@@ -501,4 +515,22 @@ func (c *Client) YouTubePlaylistTracks(playlistID string, limit int) (string, []
 		return "", nil, err
 	}
 	return res.Title, res.Tracks, nil
+}
+
+func (c *Client) Lyrics(videoID, title, artist string) (*LyricsData, error) {
+	if !ValidVideoID(videoID) {
+		return nil, fmt.Errorf("invalid video id")
+	}
+	out, err := c.runHelper(25*time.Second, "lyrics", videoID, title, artist)
+	if err != nil {
+		return nil, err
+	}
+	var res LyricsData
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	if res.Lines == nil {
+		res.Lines = []LyricLine{}
+	}
+	return &res, nil
 }

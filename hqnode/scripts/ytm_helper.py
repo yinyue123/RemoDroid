@@ -1090,6 +1090,86 @@ def main():
             print(json.dumps({"playlists": pls}, ensure_ascii=False))
             return
 
+        if cmd == "lyrics":
+            vid = sys.argv[2].strip() if len(sys.argv) > 2 else ""
+            title = sys.argv[3].strip() if len(sys.argv) > 3 else ""
+            artist = sys.argv[4].strip() if len(sys.argv) > 4 else ""
+            if not vid:
+                raise ValueError("missing video_id")
+            ytm = load_ytm(headers_path)
+
+            def fetch_lyrics_for_vid(target_vid):
+                wp = ytm.get_watch_playlist(videoId=target_vid, limit=1) or {}
+                lid = wp.get("lyrics")
+                if not lid:
+                    return None
+                res = None
+                try:
+                    res = ytm.get_lyrics(lid, timestamps=True)
+                except Exception:
+                    res = None
+                if not res:
+                    try:
+                        res = ytm.get_lyrics(lid, timestamps=False)
+                    except Exception:
+                        res = None
+                return res
+
+            res = None
+            try:
+                res = fetch_lyrics_for_vid(vid)
+            except Exception:
+                res = None
+
+            # Fallback: if this is a YouTube video/MV without lyrics, look up the matching YTM song.
+            if not res and title:
+                q = f"{title} {artist}".strip() if artist and artist.lower() != "unknown artist" else title
+                try:
+                    hits = ytm.search(q, filter="songs", limit=2) or []
+                    for h in hits:
+                        hvid = h.get("videoId")
+                        if hvid and hvid != vid:
+                            res = fetch_lyrics_for_vid(hvid)
+                            if res:
+                                break
+                except Exception:
+                    pass
+
+            if not res:
+                print(json.dumps({"video_id": vid, "lyrics": "", "lines": [], "has_timestamps": False, "source": ""}, ensure_ascii=False))
+                return
+
+            source = res.get("source") or ""
+            raw_lyrics = res.get("lyrics")
+            has_ts = bool(res.get("hasTimestamps")) and isinstance(raw_lyrics, list)
+            lines = []
+            text = ""
+            if has_ts:
+                parts = []
+                for ln in raw_lyrics:
+                    if isinstance(ln, dict):
+                        t = ln.get("text") or ln.get("lyricLine") or ""
+                        st = int(ln.get("start_time") or 0)
+                        et = int(ln.get("end_time") or 0)
+                    else:
+                        t = getattr(ln, "text", "") or ""
+                        st = int(getattr(ln, "start_time", 0) or 0)
+                        et = int(getattr(ln, "end_time", 0) or 0)
+                    lines.append({"text": t, "start_ms": st, "end_ms": et})
+                    parts.append(t)
+                text = "\n".join(parts)
+            elif isinstance(raw_lyrics, str):
+                text = raw_lyrics
+
+            print(json.dumps({
+                "video_id": vid,
+                "lyrics": text,
+                "lines": lines,
+                "has_timestamps": has_ts and len(lines) > 0,
+                "source": source,
+            }, ensure_ascii=False))
+            return
+
         raise ValueError(f"unknown command: {cmd}")
 
     except Exception as e:

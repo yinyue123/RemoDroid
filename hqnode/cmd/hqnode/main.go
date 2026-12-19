@@ -410,6 +410,42 @@ func main() {
 		writeJSON(w, 200, map[string]any{"tracks": tracks})
 	}))
 
+	mux.HandleFunc("/api/lyrics", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		vid := strings.TrimSpace(r.URL.Query().Get("video_id"))
+		if !ytm.ValidVideoID(vid) {
+			writeJSON(w, 400, map[string]string{"error": "invalid video id"})
+			return
+		}
+		title := strings.TrimSpace(r.URL.Query().Get("title"))
+		artist := strings.TrimSpace(r.URL.Query().Get("artist"))
+		refresh := r.URL.Query().Get("refresh") == "1"
+		cacheKey := "lyrics:" + vid
+		if !refresh {
+			if raw, ok := metaCache.Get(cacheKey); ok {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("X-HQNode-Cache", "hit")
+				w.WriteHeader(200)
+				_, _ = w.Write(raw)
+				return
+			}
+		}
+		data, err := ytmClient.Lyrics(vid, title, artist)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		if data != nil && (data.Lyrics != "" || len(data.Lines) > 0) {
+			if raw, err := metaCache.Set(cacheKey, data); err == nil {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("X-HQNode-Cache", "fresh")
+				w.WriteHeader(200)
+				_, _ = w.Write(raw)
+				return
+			}
+		}
+		writeJSON(w, 200, data)
+	}))
+
 	mux.HandleFunc("/api/library/albums", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		serveCached(w, r, "albums", 400, func() (any, error) {
