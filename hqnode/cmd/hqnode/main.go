@@ -88,6 +88,7 @@ func main() {
 	geminiMgr := gemini.NewManager(configDir)
 	geminiMgr.SetDialContext(netMgr.DialContext)
 	imgProxy := newImageProxy(filepath.Join(cacheDir, "img"), netMgr.DialContext)
+	lrcClient := newLRCLIBClient(netMgr.DialContext)
 
 	serveCached := func(w http.ResponseWriter, r *http.Request, key string, errStatus int, fetch func() (any, error)) {
 		if r.URL.Query().Get("cache") == "1" {
@@ -418,8 +419,9 @@ func main() {
 		}
 		title := strings.TrimSpace(r.URL.Query().Get("title"))
 		artist := strings.TrimSpace(r.URL.Query().Get("artist"))
+		durSec, _ := strconv.Atoi(r.URL.Query().Get("duration"))
 		refresh := r.URL.Query().Get("refresh") == "1"
-		cacheKey := "lyrics:" + vid
+		cacheKey := "lyrics_v2:" + vid
 		if !refresh {
 			if raw, ok := metaCache.Get(cacheKey); ok {
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -429,10 +431,20 @@ func main() {
 				return
 			}
 		}
-		data, err := ytmClient.Lyrics(vid, title, artist)
-		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
-			return
+
+		// Prefer LRCLIB synced LRC timestamps first (fast ~300ms, enables smooth auto-scroll).
+		var data *ytm.LyricsData
+		if title != "" {
+			data = lrcClient.FetchSynced(r.Context(), vid, title, artist, durSec)
+		}
+		// Fall back to YouTube Music lyrics (timed or plain) when LRCLIB has no synced match.
+		if data == nil {
+			var err error
+			data, err = ytmClient.Lyrics(vid, title, artist)
+			if err != nil {
+				writeJSON(w, 500, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		if data != nil && (data.Lyrics != "" || len(data.Lines) > 0) {
 			if raw, err := metaCache.Set(cacheKey, data); err == nil {

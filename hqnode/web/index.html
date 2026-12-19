@@ -268,7 +268,7 @@
     padding-bottom: 12px; border-bottom: 1px solid var(--border);
   }
   .lyrics-header img { width: 48px; height: 48px; border-radius: 6px; object-fit: cover; background: #222; flex-shrink: 0; }
-  .lyrics-body { max-width: 720px; padding: 4px 2px 36px; }
+  .lyrics-body { max-width: 720px; padding: 4px 2px 45vh; }
   .lyrics-plain {
     font-size: 18px; line-height: 1.85; color: #f1f5f9; white-space: pre-wrap;
     word-break: break-word; letter-spacing: 0.01em;
@@ -445,6 +445,7 @@
           <div id="lyrics-title" style="font-size:15px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
           <div id="lyrics-artist" class="muted" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;"></div>
         </div>
+        <span id="lyrics-synced-badge" class="pill online" style="display:none;">Synced</span>
         <button id="lyrics-refresh" class="btn sm">Refresh</button>
       </div>
       <div id="lyrics-body" class="lyrics-body">
@@ -1807,15 +1808,20 @@ $('lyrics-refresh').onclick = () => {
   syncLyricsWithCurrentTrack(cur, true);
 };
 
-window.addEventListener('scroll', () => {
-  if (viewState.tab === 'queue' && currentQueueSubtab === 'lyrics') {
-    userLyricsScrollAt = Date.now();
-  }
-}, { passive: true });
+// Only treat real user scroll gestures (touch/wheel) as manual scroll, never programmatic scrollIntoView!
+['wheel', 'touchstart'].forEach(ev => {
+  window.addEventListener(ev, () => {
+    if ($('tab-queue').style.display !== 'none' && currentQueueSubtab === 'lyrics') {
+      userLyricsScrollAt = Date.now();
+    }
+  }, { passive: true });
+});
 
 function renderLyricsData(data) {
   currentLyricsData = data;
   lastActiveLyricIdx = -1;
+  const badge = $('lyrics-synced-badge');
+  if (badge) badge.style.display = (data && data.has_timestamps && data.lines && data.lines.length) ? 'inline-block' : 'none';
   const body = $('lyrics-body');
   body.innerHTML = '';
   if (!data || (!data.lyrics && !(data.lines && data.lines.length))) {
@@ -1922,6 +1928,7 @@ async function syncLyricsWithCurrentTrack(cur, forceRefresh) {
       video_id: cur.id,
       title: cur.title || '',
       artist: cur.artist || '',
+      duration: String(cur.duration || 0),
     });
     if (forceRefresh) qs.set('refresh', '1');
     const data = await api('/api/lyrics?' + qs.toString());
