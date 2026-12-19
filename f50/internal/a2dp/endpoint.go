@@ -118,8 +118,11 @@ func (ep *Endpoint) tryRegister() error {
 		ep.mu.Unlock()
 	}
 
-	// SBC capabilities: 44.1/48kHz, all channel modes, all blocks/subbands/alloc, bitpool 2..53.
-	caps := []byte{0xFF, 0xFF, 0x02, 0x35}
+	// SBC capabilities matching what FFmpeg's sbcenc produces at 180-420 kbps:
+	// 48/44.1 kHz, Stereo, 16 blocks, 8 subbands, Loudness allocation, bitpool 2..53.
+	// Advertising exact capabilities ensures both Source- and Sink-initiated AVDTP
+	// negotiation match the encoded SBC stream.
+	caps := []byte{0x32, 0x15, 0x02, 0x35}
 	props := map[string]dbus.Variant{
 		"UUID":         dbus.MakeVariant(a2dpSourceUUID),
 		"Codec":        dbus.MakeVariant(sbcCodecID),
@@ -180,24 +183,28 @@ func (ep *Endpoint) SelectConfiguration(caps []byte) ([]byte, *dbus.Error) {
 		return nil, dbus.NewError("org.bluez.Error.InvalidArguments", []any{"capabilities too short"})
 	}
 
-	// Byte 0: frequency (upper 4 bits) + channel mode (lower 4 bits)
+	// Byte 0: frequency (upper 4 bits) + channel mode (lower 4 bits).
+	// Prefer 48 kHz (native YouTube Opus rate, avoids 48k->44.1k resampling) and
+	// Stereo (matches FFmpeg sbcenc's SBC_MODE_STEREO at 180-420 kbps).
 	var b0 byte
 	switch {
-	case caps[0]&0x20 != 0: // 44.1 kHz
-		b0 |= 0x20
 	case caps[0]&0x10 != 0: // 48 kHz
 		b0 |= 0x10
+	case caps[0]&0x20 != 0: // 44.1 kHz
+		b0 |= 0x20
 	case caps[0]&0x40 != 0: // 32 kHz
 		b0 |= 0x40
+	case caps[0]&0x80 != 0: // 16 kHz
+		b0 |= 0x80
 	default:
 		b0 |= 0x20
 	}
 
 	switch {
-	case caps[0]&0x01 != 0: // Joint Stereo
-		b0 |= 0x01
 	case caps[0]&0x02 != 0: // Stereo
 		b0 |= 0x02
+	case caps[0]&0x01 != 0: // Joint Stereo
+		b0 |= 0x01
 	case caps[0]&0x04 != 0: // Dual Channel
 		b0 |= 0x04
 	default: // Mono
@@ -250,8 +257,10 @@ func (ep *Endpoint) SelectConfiguration(caps []byte) ([]byte, *dbus.Error) {
 func (ep *Endpoint) SetConfiguration(transport dbus.ObjectPath, properties map[string]dbus.Variant) *dbus.Error {
 	sampleRate := 44100
 	maxBitpool := 53
+	var cfgHex string
 	if v, ok := properties["Configuration"]; ok {
 		if cfg, ok := v.Value().([]byte); ok && len(cfg) >= 4 {
+			cfgHex = fmt.Sprintf("%x", cfg)
 			switch {
 			case cfg[0]&0x10 != 0:
 				sampleRate = 48000
@@ -285,7 +294,7 @@ func (ep *Endpoint) SetConfiguration(transport dbus.ObjectPath, properties map[s
 	onConn := ep.onConnected
 	ep.mu.Unlock()
 
-	log.Printf("a2dp: SetConfiguration transport=%s device=%s rate=%d maxBitpool=%d", transport, devMAC, sampleRate, maxBitpool)
+	log.Printf("a2dp: SetConfiguration transport=%s device=%s cfg=%s rate=%d maxBitpool=%d", transport, devMAC, cfgHex, sampleRate, maxBitpool)
 	if onConn != nil {
 		go onConn(devMAC)
 	}

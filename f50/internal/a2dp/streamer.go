@@ -2,7 +2,9 @@ package a2dp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,7 +27,77 @@ const (
 	rtpHeaderSize        = 12
 	sbcPayloadHdr        = 1
 	maxSBCFramesPkt      = 15
+	maxL2CAPMTU          = 672                    // fits in a single BT 2-DH5 packet for 2.4GHz Wi-Fi coexistence
+	musicHeadroom        = 0.82                   // ~ -1.7 dB headroom to prevent float->s16 & SBC subband clipping
+	stallReanchor        = 60 * time.Millisecond  // re-anchor clock after network/CPU stalls instead of burst-flooding
+	minPacketGap         = 4 * time.Millisecond   // never slam consecutive L2CAP packets back-to-back
 )
+
+type sbcFrame struct {
+	data       []byte
+	samples    int
+	sampleRate int
+	blocks     int
+	mode       int
+	subbands   int
+	bitpool    int
+}
+
+type limitedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := b.max - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(b.buf.String())
+}
+
+// sbcBitrateForConfig computes a target SBC bitpool (strictly <= negotiated maxBitpool)
+// and the corresponding FFmpeg -b:a bitrate (bps) for Stereo / 16 blocks / 8 subbands.
+// Using FFmpeg's libavcodec/sbcenc.c formula:
+//
+//	bitpool = (((bit_rate * 128) / sample_rate) - 96 + 8) / 16
+//
+// Setting bit_rate = (96 + 16*bp) * sample_rate / 128 guarantees the encoded bitpool
+// never exceeds bp (unlike a hardcoded 328k at 44.1 kHz, which rounds up to bitpool 54 > 53).
+func sbcBitrateForConfig(sampleRate, maxBitpool int) (bitpool int, bitrate int) {
+	if sampleRate <= 0 {
+		sampleRate = 44100
+	}
+	// A2DP Spec v1.3 Table 4.7 recommended High Quality bitpool ceilings:
+	// 53 for 44.1 kHz (~325 kbps), 51 for 48 kHz (~342 kbps).
+	capBP := 53
+	if sampleRate >= 48000 {
+		capBP = 51
+	}
+	bp := maxBitpool
+	if bp <= 0 || bp > capBP {
+		bp = capBP
+	}
+	if bp < 2 {
+		bp = 2
+	}
+	frameBits := 96 + 16*bp
+	bitrate = (frameBits * sampleRate) / 128
+	return bp, bitrate
+}
 
 // Streamer acquires the BlueZ MediaTransport1 socket and streams ffmpeg SBC frames wrapped in RTP.
 type Streamer struct {
@@ -114,11 +187,12 @@ func (s *Streamer) Stop() {
 
 // PlayTestChime generates a 2-second 3-note chime via ffmpeg and streams it over A2DP.
 func (s *Streamer) PlayTestChime() error {
-	_, _, sampleRate, _, volume, err := s.ep.transportInfo()
+	_, _, sampleRate, maxBitpool, volume, err := s.ep.transportInfo()
 	if err != nil {
 		return err
 	}
 	volGain := float64(volume) / 100.0 * 0.45
+	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-f", "lavfi", "-i", "sine=frequency=523:duration=0.55",
@@ -128,7 +202,7 @@ func (s *Streamer) PlayTestChime() error {
 		"-f", "sbc", "-c:a", "sbc",
 		"-ar", strconv.Itoa(sampleRate),
 		"-ac", "2",
-		"-b:a", "328k",
+		"-b:a", strconv.Itoa(bitrate),
 		"pipe:1",
 	}
 	return s.streamFFmpeg(args)
@@ -136,11 +210,12 @@ func (s *Streamer) PlayTestChime() error {
 
 // PlayTone plays a short notification tone ("hotspot", "cellular", or "error") over A2DP.
 func (s *Streamer) PlayTone(kind string) error {
-	_, _, sampleRate, _, volume, err := s.ep.transportInfo()
+	_, _, sampleRate, maxBitpool, volume, err := s.ep.transportInfo()
 	if err != nil {
 		return err
 	}
 	volGain := float64(volume) / 100.0 * 0.45
+	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
 	var f1, f2 int
 	switch kind {
 	case "hotspot":
@@ -158,7 +233,7 @@ func (s *Streamer) PlayTone(kind string) error {
 		"-f", "sbc", "-c:a", "sbc",
 		"-ar", strconv.Itoa(sampleRate),
 		"-ac", "2",
-		"-b:a", "328k",
+		"-b:a", strconv.Itoa(bitrate),
 		"pipe:1",
 	}
 	return s.streamFFmpeg(args)
@@ -166,11 +241,12 @@ func (s *Streamer) PlayTone(kind string) error {
 
 // PlayInput streams any ffmpeg-supported input (file or HTTP audio stream URL) over A2DP.
 func (s *Streamer) PlayInput(input string) error {
-	_, _, sampleRate, _, volume, err := s.ep.transportInfo()
+	_, _, sampleRate, maxBitpool, volume, err := s.ep.transportInfo()
 	if err != nil {
 		return err
 	}
-	volGain := float64(volume) / 100.0
+	volGain := float64(volume) / 100.0 * musicHeadroom
+	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
@@ -180,7 +256,7 @@ func (s *Streamer) PlayInput(input string) error {
 		"-f", "sbc", "-c:a", "sbc",
 		"-ar", strconv.Itoa(sampleRate),
 		"-ac", "2",
-		"-b:a", "328k",
+		"-b:a", strconv.Itoa(bitrate),
 		"pipe:1",
 	}
 	return s.streamFFmpeg(args)
@@ -190,7 +266,7 @@ func (s *Streamer) PlayInput(input string) error {
 // work regardless of whether OpenWrt ffmpeg has TLS compiled in) and pipes it into ffmpeg -> SBC -> A2DP.
 // Returns (completedNaturally, err).
 func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
-	_, _, sampleRate, _, volume, err := s.ep.transportInfo()
+	_, _, sampleRate, maxBitpool, volume, err := s.ep.transportInfo()
 	if err != nil {
 		return false, err
 	}
@@ -233,7 +309,8 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 		return false, fmt.Errorf("stream HTTP %d", resp.StatusCode)
 	}
 
-	volGain := float64(volume) / 100.0
+	volGain := float64(volume) / 100.0 * musicHeadroom
+	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-i", "pipe:0",
@@ -242,7 +319,7 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 		"-f", "sbc", "-c:a", "sbc",
 		"-ar", strconv.Itoa(sampleRate),
 		"-ac", "2",
-		"-b:a", "328k",
+		"-b:a", strconv.Itoa(bitrate),
 		"pipe:1",
 	}
 	return s.streamFFmpegWithContext(ctx, args, resp.Body)
@@ -283,7 +360,7 @@ func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
 }
 
 func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []string, stdin io.Reader) (bool, error) {
-	conn, tPath, sampleRate, _, _, err := s.ep.transportInfo()
+	conn, tPath, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
 	if err != nil {
 		return false, err
 	}
@@ -300,16 +377,23 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 		}
 	}
 	rawFD := int(fd)
+	sndTimeout := syscall.Timeval{Sec: 2, Usec: 0}
+	_ = syscall.SetsockoptTimeval(rawFD, syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &sndTimeout)
 
 	defer func() {
 		_ = syscall.Close(rawFD)
 		_ = obj.Call("org.bluez.MediaTransport1.Release", 0).Err
 	}()
 
-	cmd := exec.CommandContext(ctx, "ffmpeg", ffmpegArgs...)
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+
+	stderrBuf := &limitedBuffer{max: 2048}
+	cmd := exec.CommandContext(streamCtx, "ffmpeg", ffmpegArgs...)
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
+	cmd.Stderr = stderrBuf
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return false, fmt.Errorf("ffmpeg stdout pipe: %w", err)
@@ -317,26 +401,108 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 	if err := cmd.Start(); err != nil {
 		return false, fmt.Errorf("start ffmpeg: %w", err)
 	}
+
+	frameCh := make(chan sbcFrame, 256)
+	readErrCh := make(chan error, 1)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer close(frameCh)
+		reader := bufio.NewReaderSize(stdout, 64*1024)
+		for {
+			f, rerr := readSBCFrame(reader, sampleRate)
+			if rerr != nil {
+				if rerr != io.EOF {
+					readErrCh <- rerr
+				}
+				return
+			}
+			select {
+			case frameCh <- f:
+			case <-streamCtx.Done():
+				return
+			}
+		}
+	}()
+
 	defer func() {
-		_ = cmd.Process.Kill()
+		streamCancel()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-readerDone
 		_ = cmd.Wait()
 	}()
 
 	mtu := int(writeMTU)
-	if mtu < 128 {
-		mtu = 672
+	if mtu < 128 || mtu > maxL2CAPMTU {
+		mtu = maxL2CAPMTU
 	}
 	maxPayload := mtu - rtpHeaderSize - sbcPayloadHdr
 
-	reader := bufio.NewReaderSize(stdout, 32*1024)
+	// Prebuffer a small batch of SBC frames before anchoring the A2DP send clock so
+	// ffmpeg startup/probing latency never causes an initial L2CAP packet burst.
+	prebufTarget := 8
+	if stdin != nil {
+		prebufTarget = 24 // ~64-70 ms of SBC audio
+	}
+	prebuf := make([]sbcFrame, 0, prebufTarget)
+	eof := false
+	for len(prebuf) < prebufTarget {
+		select {
+		case <-streamCtx.Done():
+			return false, nil
+		case f, ok := <-frameCh:
+			if !ok {
+				eof = true
+			} else {
+				prebuf = append(prebuf, f)
+			}
+		}
+		if eof {
+			break
+		}
+	}
+
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	sleepCtx := func(d time.Duration) error {
+		if d <= 0 {
+			return nil
+		}
+		timer.Reset(d)
+		select {
+		case <-streamCtx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return streamCtx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+
 	var (
-		seq          uint16 = 1
-		rtpTimestamp uint32
-		totalSamples int64
-		startTime    = time.Now()
-		pktFrames    = make([]byte, 0, maxPayload)
-		frameCount   int
-		pktSamples   uint32
+		seq           uint16 = 1
+		rtpTimestamp  uint32
+		totalSamples  int64
+		startTime     time.Time
+		lastWriteTime time.Time
+		pacingStarted bool
+		loggedHeader  bool
+		pktFrames     = make([]byte, 0, maxPayload)
+		frameCount    int
+		pktSamples    uint32
 	)
 
 	flushPacket := func() error {
@@ -362,19 +528,34 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 			return err
 		}
 
-		// Sample-accurate monotonic pacing to prevent buffer underrun or overrun.
-		targetTime := startTime.Add(time.Duration(totalSamples) * time.Second / time.Duration(sampleRate))
-		if wait := time.Until(targetTime); wait > time.Millisecond {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
+		// Sample-accurate monotonic pacing anchored at first real audio packet,
+		// with stall re-anchoring and minimum inter-packet spacing to prevent L2CAP bursts.
+		now := time.Now()
+		if !pacingStarted {
+			startTime = now
+			pacingStarted = true
+		} else {
+			elapsedAudio := time.Duration(totalSamples) * time.Second / time.Duration(sampleRate)
+			targetTime := startTime.Add(elapsedAudio)
+			wait := targetTime.Sub(now)
+			if wait < -stallReanchor {
+				startTime = now.Add(-elapsedAudio)
+				wait = 0
+			}
+			if minWait := minPacketGap - now.Sub(lastWriteTime); minWait > wait {
+				wait = minWait
+			}
+			if wait > 500*time.Microsecond {
+				if err := sleepCtx(wait); err != nil {
+					return err
+				}
 			}
 		}
 
-		if _, err := syscall.Write(rawFD, raw); err != nil {
+		if err := writeL2CAPPacket(streamCtx, rawFD, raw); err != nil {
 			return fmt.Errorf("write A2DP socket: %w", err)
 		}
+		lastWriteTime = time.Now()
 		if seq == 1 {
 			s.notifyPlaybackStarted()
 		}
@@ -389,25 +570,40 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 		return nil
 	}
 
-	for {
+	prebufIdx := 0
+	nextFrame := func() (sbcFrame, bool) {
+		if prebufIdx < len(prebuf) {
+			f := prebuf[prebufIdx]
+			prebufIdx++
+			return f, true
+		}
+		if eof {
+			return sbcFrame{}, false
+		}
 		select {
-		case <-ctx.Done():
-			return false, nil
-		default:
+		case <-streamCtx.Done():
+			return sbcFrame{}, false
+		case f, ok := <-frameCh:
+			if !ok {
+				eof = true
+				return sbcFrame{}, false
+			}
+			return f, true
+		}
+	}
+
+	for {
+		f, ok := nextFrame()
+		if !ok {
+			break
+		}
+		if !loggedHeader {
+			loggedHeader = true
+			log.Printf("a2dp: stream started mtu=%d(writeMTU=%d) rate=%d mode=%s blocks=%d subbands=%d bitpool=%d(max=%d) frameLen=%d",
+				mtu, writeMTU, f.sampleRate, sbcModeName(f.mode), f.blocks, f.subbands, f.bitpool, maxBitpool, len(f.data))
 		}
 
-		frame, samples, err := readSBCFrame(reader)
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			if ctx.Err() != nil {
-				return false, nil
-			}
-			return false, err
-		}
-
-		if frameCount > 0 && (len(pktFrames)+len(frame) > maxPayload || frameCount >= maxSBCFramesPkt) {
+		if frameCount > 0 && (len(pktFrames)+len(f.data) > maxPayload || frameCount >= maxSBCFramesPkt) {
 			if err := flushPacket(); err != nil {
 				if ctx.Err() != nil {
 					return false, nil
@@ -415,37 +611,122 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 				return false, err
 			}
 		}
-		pktFrames = append(pktFrames, frame...)
+		pktFrames = append(pktFrames, f.data...)
 		frameCount++
-		pktSamples += uint32(samples)
+		pktSamples += uint32(f.samples)
+	}
+
+	if ctx.Err() != nil {
+		return false, nil
+	}
+
+	select {
+	case rerr := <-readErrCh:
+		if msg := stderrBuf.String(); msg != "" {
+			log.Printf("a2dp: ffmpeg stderr: %s", msg)
+		}
+		return false, rerr
+	default:
 	}
 
 	if err := flushPacket(); err != nil {
 		log.Printf("a2dp: final flush error: %v", err)
 	}
+	if totalSamples == 0 {
+		if msg := stderrBuf.String(); msg != "" {
+			log.Printf("a2dp: ffmpeg produced no audio: %s", msg)
+			return false, fmt.Errorf("ffmpeg produced no audio: %s", msg)
+		}
+	}
 	return ctx.Err() == nil && totalSamples > 0, nil
 }
 
-// readSBCFrame reads one complete SBC frame starting at syncword 0x9C and returns (frameBytes, samplesPerFrame).
-func readSBCFrame(r *bufio.Reader) ([]byte, int, error) {
+func writeL2CAPPacket(ctx context.Context, fd int, data []byte) error {
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for {
+		_, err := syscall.Write(fd, data)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			continue
+		}
+		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+			if time.Now().After(deadline) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(2 * time.Millisecond):
+			}
+			continue
+		}
+		return err
+	}
+}
+
+func sbcModeName(mode int) string {
+	switch mode {
+	case 0:
+		return "mono"
+	case 1:
+		return "dual"
+	case 2:
+		return "stereo"
+	case 3:
+		return "joint_stereo"
+	default:
+		return "unknown"
+	}
+}
+
+func sbcSampleRateFromBits(bits byte) int {
+	switch bits & 0x03 {
+	case 0:
+		return 16000
+	case 1:
+		return 32000
+	case 2:
+		return 44100
+	case 3:
+		return 48000
+	default:
+		return 0
+	}
+}
+
+// readSBCFrame reads one complete SBC frame starting at syncword 0x9C and returns its metadata and bytes.
+func readSBCFrame(r *bufio.Reader, expectedSampleRate int) (sbcFrame, error) {
 	for {
 		b, err := r.ReadByte()
 		if err != nil {
-			return nil, 0, err
+			return sbcFrame{}, err
 		}
 		if b != sbcSyncword {
 			continue
 		}
-		hdr := make([]byte, 4)
-		hdr[0] = b
-		if _, err := io.ReadFull(r, hdr[1:4]); err != nil {
-			return nil, 0, err
+		rest, err := r.Peek(3)
+		if err != nil {
+			return sbcFrame{}, err
 		}
+		hdr := [4]byte{b, rest[0], rest[1], rest[2]}
 
+		sr := sbcSampleRateFromBits(hdr[1] >> 6)
 		blocks := 4 * (int((hdr[1]>>4)&0x03) + 1)
 		mode := int((hdr[1] >> 2) & 0x03)
 		subbands := 4 * (int(hdr[1]&0x01) + 1)
 		bitpool := int(hdr[2])
+
+		if bitpool < 2 || bitpool > 250 {
+			continue
+		}
+		if expectedSampleRate > 0 && sr != expectedSampleRate {
+			continue
+		}
 
 		channels := 2
 		if mode == 0 {
@@ -465,11 +746,22 @@ func readSBCFrame(r *bufio.Reader) ([]byte, int, error) {
 			continue
 		}
 
-		frame := make([]byte, frameLen)
-		copy(frame[:4], hdr)
-		if _, err := io.ReadFull(r, frame[4:]); err != nil {
-			return nil, 0, err
+		if _, err := r.Discard(3); err != nil {
+			return sbcFrame{}, err
 		}
-		return frame, blocks * subbands, nil
+		frame := make([]byte, frameLen)
+		copy(frame[:4], hdr[:])
+		if _, err := io.ReadFull(r, frame[4:]); err != nil {
+			return sbcFrame{}, err
+		}
+		return sbcFrame{
+			data:       frame,
+			samples:    blocks * subbands,
+			sampleRate: sr,
+			blocks:     blocks,
+			mode:       mode,
+			subbands:   subbands,
+			bitpool:    bitpool,
+		}, nil
 	}
 }

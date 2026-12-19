@@ -1,0 +1,97 @@
+package a2dp
+
+import (
+	"bufio"
+	"bytes"
+	"testing"
+)
+
+// ffmpegSBCBitpool mirrors FFmpeg libavcodec/sbcenc.c sbc_encode_init() for stereo 8-subband 16-block output.
+func ffmpegSBCBitpool(sampleRate, bitRate int) (mode string, bitpool int) {
+	joint := bitRate < 180000 || bitRate > 420000
+	mode = "stereo"
+	jointBits := 0
+	if joint {
+		mode = "joint_stereo"
+		jointBits = 8
+	}
+	d := 16
+	bitpool = (((bitRate * 8 * 16) / sampleRate) - 4*8*2 - jointBits - 32 + d/2) / d
+	return mode, bitpool
+}
+
+func TestSBCBitrateForConfigNeverExceedsMaxBitpool(t *testing.T) {
+	// Verify the old hardcoded 328000 bps bug at 44.1 kHz indeed produced bitpool 54 > 53.
+	if mode, oldBP := ffmpegSBCBitpool(44100, 328000); mode != "stereo" || oldBP != 54 {
+		t.Fatalf("expected legacy 328k@44.1k to yield stereo bitpool 54, got %s/%d", mode, oldBP)
+	}
+
+	rates := []int{44100, 48000, 32000, 16000}
+	for _, sr := range rates {
+		for maxBP := 2; maxBP <= 64; maxBP++ {
+			wantBP, bps := sbcBitrateForConfig(sr, maxBP)
+			if wantBP > maxBP {
+				t.Fatalf("sr=%d maxBP=%d: wantBP=%d exceeds maxBP", sr, maxBP, wantBP)
+			}
+			mode, gotBP := ffmpegSBCBitpool(sr, bps)
+			if gotBP > maxBP {
+				t.Fatalf("sr=%d maxBP=%d bps=%d: ffmpeg bitpool=%d exceeds maxBP (mode=%s)", sr, maxBP, bps, gotBP, mode)
+			}
+			if sr == 44100 && maxBP == 53 && (mode != "stereo" || gotBP != 53) {
+				t.Fatalf("44.1k/53: expected stereo bitpool=53, got %s/%d (bps=%d)", mode, gotBP, bps)
+			}
+			if sr == 48000 && maxBP == 53 && (mode != "stereo" || gotBP != 51) {
+				t.Fatalf("48k/53: expected stereo bitpool=51, got %s/%d (bps=%d)", mode, gotBP, bps)
+			}
+		}
+	}
+}
+
+func TestSelectConfigurationPrefers48kStereo(t *testing.T) {
+	ep := &Endpoint{}
+
+	// Full sink capabilities (44.1+48kHz, all modes, all blocks/subbands/alloc, bitpool 2..53).
+	sel, derr := ep.SelectConfiguration([]byte{0xFF, 0xFF, 0x02, 0x35})
+	if derr != nil {
+		t.Fatalf("SelectConfiguration error: %v", derr)
+	}
+	want := []byte{0x12, 0x15, 0x02, 0x35} // 48kHz + Stereo, 16 blocks + 8 subbands + Loudness, 2..53
+	if !bytes.Equal(sel, want) {
+		t.Fatalf("SelectConfiguration = %x, want %x", sel, want)
+	}
+
+	// Sink supporting only 44.1kHz + Joint Stereo + maxBitpool 35.
+	sel2, derr := ep.SelectConfiguration([]byte{0x21, 0x15, 0x02, 35})
+	if derr != nil {
+		t.Fatalf("SelectConfiguration fallback error: %v", derr)
+	}
+	want2 := []byte{0x21, 0x15, 0x02, 35}
+	if !bytes.Equal(sel2, want2) {
+		t.Fatalf("SelectConfiguration fallback = %x, want %x", sel2, want2)
+	}
+}
+
+func TestReadSBCFrameAndFalseSyncRecovery(t *testing.T) {
+	// Build a valid 48 kHz, 16 blocks, Stereo, Loudness, 8 subbands, bitpool 51 frame (114 bytes).
+	// hdr[1]: sr=3(48k)<<6 | blocks=3(16)<<4 | mode=2(Stereo)<<2 | alloc=0(Loudness)<<1 | subbands=1(8) = 0xF9
+	valid := make([]byte, 114)
+	valid[0] = sbcSyncword
+	valid[1] = (3 << 6) | (3 << 4) | (2 << 2) | 1
+	valid[2] = 51
+	valid[3] = 0xAB
+	valid[len(valid)-1] = 0xEF
+
+	// Prefix with a false 0x9C byte whose hdr[1:4] immediately contains the real syncword 0x9C!
+	stream := append([]byte{0x9C, 0x00}, valid...)
+	r := bufio.NewReader(bytes.NewReader(stream))
+	f, err := readSBCFrame(r, 48000)
+	if err != nil {
+		t.Fatalf("readSBCFrame failed: %v", err)
+	}
+	if len(f.data) != 114 || f.sampleRate != 48000 || f.blocks != 16 || f.subbands != 8 || f.mode != 2 || f.bitpool != 51 || f.samples != 128 {
+		t.Fatalf("unexpected parsed frame: %+v len=%d", f, len(f.data))
+	}
+	if f.data[len(f.data)-1] != 0xEF {
+		t.Fatalf("tail byte mismatch: got 0x%02x want 0xEF", f.data[len(f.data)-1])
+	}
+}
