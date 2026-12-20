@@ -164,9 +164,68 @@
   .now-playing .np-artist { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .controls { display: flex; align-items: center; gap: 8px; }
   .target-box { display: flex; align-items: center; gap: 8px; }
-  .vol-wrap { display: inline-flex; align-items: center; gap: 5px; }
+  .vol-wrap { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; padding: 4px 6px; border-radius: 8px; transition: background 0.15s; -webkit-tap-highlight-color: transparent; }
+  .vol-wrap:hover { background: rgba(255,255,255,0.06); }
+  .vol-wrap.vol-narrow #vol-bar { pointer-events: none; }
   .vol-pct { font-size: 11px; color: var(--muted); min-width: 28px; text-align: right; font-variant-numeric: tabular-nums; }
   .vol-pct.manual-high { color: #fbbf24; font-weight: 600; }
+
+  .vol-popover {
+    position: fixed; left: 50%; bottom: 110px;
+    transform: translateX(-50%) translateY(10px) scale(0.97);
+    width: min(92vw, 480px); z-index: 95;
+    background: rgba(20, 22, 28, 0.96); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 255, 255, 0.13); border-radius: 16px;
+    padding: 14px 16px 16px;
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.6);
+    opacity: 0; pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    touch-action: none;
+  }
+  .vol-popover.open {
+    opacity: 1; pointer-events: auto;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+  .vol-pop-head {
+    display: flex; align-items: baseline; justify-content: space-between;
+    margin-bottom: 12px; gap: 10px;
+  }
+  .vol-pop-title { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+  .vol-pop-title strong { color: var(--text); font-size: 14px; font-weight: 600; }
+  .vol-pop-pct { font-size: 22px; font-weight: 700; color: #fff; font-variant-numeric: tabular-nums; }
+  .vol-pop-pct.manual-high { color: #fbbf24; }
+  .vol-pop-row { display: flex; align-items: center; gap: 12px; }
+  .vol-step-btn {
+    width: 42px; height: 42px; flex-shrink: 0; border-radius: 11px;
+    border: 1px solid var(--border); background: rgba(255,255,255,0.07);
+    color: #fff; font-size: 22px; line-height: 1; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    user-select: none; -webkit-tap-highlight-color: transparent;
+    transition: background 0.12s, transform 0.08s;
+  }
+  .vol-step-btn:hover { background: rgba(255,255,255,0.14); }
+  .vol-step-btn:active { transform: scale(0.93); background: rgba(255,255,255,0.2); }
+  .vol-pop-slider-wrap { position: relative; flex: 1; height: 42px; display: flex; align-items: center; }
+  .vol-pop-cap-tick {
+    position: absolute; top: 8px; bottom: 8px; width: 2px; left: 60%;
+    background: rgba(251, 191, 36, 0.75); border-radius: 2px; pointer-events: none; z-index: 1;
+  }
+  #vol-pop-bar {
+    -webkit-appearance: none; appearance: none; width: 100%; height: 10px;
+    border-radius: 999px; background: rgba(255,255,255,0.16); outline: none;
+    cursor: pointer; position: relative; z-index: 2; margin: 0;
+  }
+  #vol-pop-bar::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 28px; height: 28px; border-radius: 50%;
+    background: #fff; border: 3px solid var(--accent);
+    box-shadow: 0 2px 10px rgba(0,0,0,0.45); cursor: pointer;
+  }
+  #vol-pop-bar::-moz-range-thumb {
+    width: 28px; height: 28px; border-radius: 50%;
+    background: #fff; border: 3px solid var(--accent);
+    box-shadow: 0 2px 10px rgba(0,0,0,0.45); cursor: pointer;
+  }
   .pill {
     font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: var(--muted);
   }
@@ -565,8 +624,8 @@
         <button id="btn-lock-remote" class="btn sm lock-btn" title="Lock Screen Remote (iOS/Mobile)" aria-label="Lock Screen Remote">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
         </button>
-        <span class="vol-wrap">
-          <input id="vol-bar" type="range" min="0" max="100" value="30" style="width:76px;" title="Volume (Car web cap: 50%)">
+        <span id="vol-wrap" class="vol-wrap" title="点击展开长音量条精确调节">
+          <input id="vol-bar" type="range" min="0" max="100" value="30" style="width:76px;" title="Volume (Car web cap: 60%)">
           <span id="vol-pct" class="vol-pct">30%</span>
         </span>
       </div>
@@ -577,6 +636,25 @@
       <input id="seek-bar" type="range" min="0" max="100" value="0">
       <span id="tot-time">0:00</span>
     </div>
+  </div>
+</div>
+
+<div id="vol-popover" class="vol-popover" role="dialog" aria-label="精确音量调节">
+  <div class="vol-pop-head">
+    <div class="vol-pop-title">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+      <strong>音量</strong>
+      <span id="vol-pop-hint">网页上限 60%</span>
+    </div>
+    <span id="vol-pop-pct" class="vol-pop-pct">30%</span>
+  </div>
+  <div class="vol-pop-row">
+    <button id="vol-step-down" class="vol-step-btn" type="button" aria-label="音量减 1%">−</button>
+    <div class="vol-pop-slider-wrap">
+      <div id="vol-pop-cap-tick" class="vol-pop-cap-tick"></div>
+      <input id="vol-pop-bar" type="range" min="0" max="100" value="30">
+    </div>
+    <button id="vol-step-up" class="vol-step-btn" type="button" aria-label="音量加 1%">+</button>
   </div>
 </div>
 
@@ -597,12 +675,16 @@ const $ = id => document.getElementById(id);
 const audio = $('audio-el');
 const remoteAudio = $('remote-audio-el');
 
-let state = { target: 'web', queue: [], index: -1, status: 'idle', position: 0, volume: 30, max_remote_volume: 50, devices: [] };
+let state = { target: 'web', queue: [], index: -1, status: 'idle', position: 0, volume: 30, max_remote_volume: 60, devices: [] };
 let currentTrackLoaded = '';
 let likedTracks = [];
 let currentPlaylistTracks = [];
 let seeking = false;
 let volDragging = false;
+let volPopOpen = false;
+let volPopTimer = null;
+let volSendThrottleTimer = null;
+let volLastSent = -1;
 let ws = null;
 let lockRemoteEnabled = true;
 try { lockRemoteEnabled = localStorage.getItem('hqnode_lock_remote') !== '0'; } catch {}
@@ -938,11 +1020,9 @@ function syncAudioWithState() {
     ? '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>'
     : '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
   const curVol = (typeof state.volume === 'number' && !isNaN(state.volume)) ? state.volume : 30;
-  const remoteCap = state.target !== 'web' ? Math.min(50, state.max_remote_volume || 50) : 100;
+  const remoteCap = state.target !== 'web' ? Math.min(60, state.max_remote_volume || 60) : 100;
   if (!volDragging) {
-    $('vol-bar').value = curVol;
-    $('vol-pct').textContent = curVol + '%';
-    $('vol-pct').classList.toggle('manual-high', state.target !== 'web' && curVol > remoteCap);
+    renderVolumeControls(curVol, remoteCap);
   }
   $('vol-bar').title = state.target !== 'web'
     ? `车机音量 ${curVol}%（网页安全上限 ${remoteCap}%，更高请车内手动调）`
@@ -1041,43 +1121,194 @@ $('target-select').onchange = e => {
     .then(st => { state = st; syncAudioWithState(); })
     .catch(err => showNotice(err.message, true));
 };
-$('vol-bar').oninput = e => {
-  volDragging = true;
-  let v = parseInt(e.target.value, 10);
-  if (isNaN(v)) v = 0;
-  if (state.target !== 'web') {
-    const cap = Math.min(50, state.max_remote_volume || 50);
-    const curVol = (typeof state.volume === 'number') ? state.volume : 0;
-    if (v > cap) {
-      v = curVol > cap ? curVol : cap;
-      e.target.value = v;
+function getRemoteVolCap() {
+  return state.target !== 'web' ? Math.min(60, state.max_remote_volume || 60) : 100;
+}
+
+function renderVolumeControls(vol, cap) {
+  const isRemote = state.target !== 'web';
+  const isHigh = isRemote && vol > cap;
+  $('vol-bar').value = vol;
+  $('vol-pct').textContent = vol + '%';
+  $('vol-pct').classList.toggle('manual-high', isHigh);
+
+  const popBar = $('vol-pop-bar');
+  if (popBar) {
+    popBar.value = vol;
+    const fillColor = isHigh ? '#fbbf24' : '#ef4444';
+    if (isRemote && cap < 100) {
+      if (vol <= cap) {
+        popBar.style.background = `linear-gradient(to right, ${fillColor} 0%, ${fillColor} ${vol}%, rgba(255,255,255,0.22) ${vol}%, rgba(255,255,255,0.22) ${cap}%, rgba(255,255,255,0.07) ${cap}%, rgba(255,255,255,0.07) 100%)`;
+      } else {
+        popBar.style.background = `linear-gradient(to right, #ef4444 0%, #ef4444 ${cap}%, #fbbf24 ${cap}%, #fbbf24 ${vol}%, rgba(255,255,255,0.07) ${vol}%, rgba(255,255,255,0.07) 100%)`;
+      }
+      $('vol-pop-cap-tick').style.display = 'block';
+      $('vol-pop-cap-tick').style.left = cap + '%';
+      $('vol-pop-hint').textContent = isHigh
+        ? `当前手动高于 ${cap}%，调大请车内滚轮`
+        : `网页上限 ${cap}%，更高请车内调`;
+    } else {
+      popBar.style.background = `linear-gradient(to right, ${fillColor} 0%, ${fillColor} ${vol}%, rgba(255,255,255,0.2) ${vol}%, rgba(255,255,255,0.2) 100%)`;
+      $('vol-pop-cap-tick').style.display = 'none';
+      $('vol-pop-hint').textContent = '浏览器本地音量';
     }
-    $('vol-pct').classList.toggle('manual-high', v > cap);
+    $('vol-pop-pct').textContent = vol + '%';
+    $('vol-pop-pct').classList.toggle('manual-high', isHigh);
   }
-  $('vol-pct').textContent = v + '%';
+}
+
+function isVolBarNarrow() {
+  const rect = $('vol-bar').getBoundingClientRect();
+  return rect.width < 150;
+}
+
+function updateVolBarMode() {
+  $('vol-wrap').classList.toggle('vol-narrow', isVolBarNarrow());
+}
+updateVolBarMode();
+window.addEventListener('resize', updateVolBarMode);
+
+function resetVolPopTimer() {
+  if (volPopTimer) clearTimeout(volPopTimer);
+  if (volPopOpen) {
+    volPopTimer = setTimeout(closeVolPopover, 10000);
+  }
+}
+
+function openVolPopover() {
+  const pop = $('vol-popover');
+  const pb = document.querySelector('.player-bar');
+  const pbH = pb ? pb.getBoundingClientRect().height : 96;
+  pop.style.bottom = Math.round(pbH + 12) + 'px';
+  const curVol = (typeof state.volume === 'number' && !isNaN(state.volume)) ? state.volume : 30;
+  renderVolumeControls(curVol, getRemoteVolCap());
+  volPopOpen = true;
+  pop.classList.add('open');
+  resetVolPopTimer();
+}
+
+function closeVolPopover() {
+  if (!volPopOpen) return;
+  volPopOpen = false;
+  volDragging = false;
+  if (volPopTimer) { clearTimeout(volPopTimer); volPopTimer = null; }
+  $('vol-popover').classList.remove('open');
+}
+
+function sendVolumeCommand(v, immediate) {
+  const doSend = () => {
+    volLastSent = v;
+    api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'volume', value: v }) }).catch(() => {});
+  };
+  if (immediate) {
+    if (volSendThrottleTimer) { clearTimeout(volSendThrottleTimer); volSendThrottleTimer = null; }
+    doSend();
+    return;
+  }
+  if (v === volLastSent) return;
+  if (!volSendThrottleTimer) {
+    doSend();
+    volSendThrottleTimer = setTimeout(() => { volSendThrottleTimer = null; }, 160);
+  }
+}
+
+function handleVolumeAdjust(rawVal, isFinal) {
+  let v = parseInt(rawVal, 10);
+  if (isNaN(v)) v = 0;
+  v = Math.max(0, Math.min(100, v));
+  const cap = getRemoteVolCap();
+  const curVol = (typeof state.volume === 'number' && !isNaN(state.volume)) ? state.volume : 0;
+
+  if (state.target !== 'web' && v > cap) {
+    if (curVol > cap) {
+      renderVolumeControls(curVol, cap);
+      if (isFinal) {
+        showNotice(`当前车机音量 ${curVol}% 已超网页上限 (${cap}%)，调大请用方向盘滚轮`, false);
+      }
+      return;
+    }
+    v = cap;
+    renderVolumeControls(v, cap);
+    if (isFinal) {
+      showNotice(`网页音量上限 ${cap}%，超过请手动调节车机`, false);
+      sendVolumeCommand(v, true);
+    } else {
+      sendVolumeCommand(v, false);
+    }
+    return;
+  }
+
+  renderVolumeControls(v, cap);
+  sendVolumeCommand(v, isFinal);
+}
+
+// If inline volume slider is narrow, tap/click opens the wide precision popover instead of accidentally jumping volume.
+$('vol-wrap').addEventListener('click', e => {
+  updateVolBarMode();
+  if (!isVolBarNarrow()) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (volPopOpen) {
+    closeVolPopover();
+  } else {
+    openVolPopover();
+  }
+});
+
+$('vol-bar').oninput = e => {
+  if (isVolBarNarrow()) return;
+  volDragging = true;
+  handleVolumeAdjust(e.target.value, false);
 };
 $('vol-bar').onchange = e => {
+  if (isVolBarNarrow()) return;
   volDragging = false;
-  let v = parseInt(e.target.value, 10);
-  if (isNaN(v)) v = 0;
-  if (state.target !== 'web') {
-    const cap = Math.min(50, state.max_remote_volume || 50);
-    const curVol = (typeof state.volume === 'number') ? state.volume : 0;
-    if (v > cap) {
-      if (curVol > cap) {
-        e.target.value = curVol;
-        $('vol-pct').textContent = curVol + '%';
-        showNotice(`当前车机音量 ${curVol}% 已超网页安全上限 (${cap}%)，调大请用方向盘滚轮`, false);
-        return;
-      }
-      v = cap;
-      e.target.value = v;
-      $('vol-pct').textContent = v + '%';
-      showNotice(`网页音量上限 ${cap}%，超过请手动调节车机`, false);
-    }
-  }
-  api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'volume', value: v }) }).catch(() => {});
+  handleVolumeAdjust(e.target.value, true);
 };
+
+$('vol-pop-bar').addEventListener('pointerdown', () => { volDragging = true; resetVolPopTimer(); });
+$('vol-pop-bar').addEventListener('pointerup', () => { volDragging = false; resetVolPopTimer(); });
+$('vol-pop-bar').addEventListener('pointercancel', () => { volDragging = false; });
+$('vol-pop-bar').addEventListener('touchstart', () => { volDragging = true; resetVolPopTimer(); }, { passive: true });
+$('vol-pop-bar').addEventListener('touchend', () => { volDragging = false; resetVolPopTimer(); }, { passive: true });
+$('vol-pop-bar').oninput = e => {
+  volDragging = true;
+  resetVolPopTimer();
+  handleVolumeAdjust(e.target.value, false);
+};
+$('vol-pop-bar').onchange = e => {
+  volDragging = false;
+  resetVolPopTimer();
+  handleVolumeAdjust(e.target.value, true);
+};
+
+$('vol-step-down').onclick = () => {
+  resetVolPopTimer();
+  const cur = parseInt($('vol-pop-bar').value, 10) || 0;
+  const next = Math.max(0, cur - 1);
+  // If car is manually > cap (e.g. 65%), step-down safely lowers toward cap (or cur-1 if <= cap)
+  const cap = getRemoteVolCap();
+  const target = (state.target !== 'web' && cur > cap) ? cap : next;
+  handleVolumeAdjust(target, true);
+};
+$('vol-step-up').onclick = () => {
+  resetVolPopTimer();
+  const cur = parseInt($('vol-pop-bar').value, 10) || 0;
+  handleVolumeAdjust(Math.min(100, cur + 1), true);
+};
+
+$('vol-popover').addEventListener('pointerdown', e => {
+  e.stopPropagation();
+  resetVolPopTimer();
+});
+document.addEventListener('pointerdown', e => {
+  if (!volPopOpen) return;
+  if ($('vol-popover').contains(e.target) || $('vol-wrap').contains(e.target)) return;
+  closeVolPopover();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && volPopOpen) closeVolPopover();
+});
 $('seek-bar').oninput = () => { seeking = true; $('cur-time').textContent = fmtTime($('seek-bar').value); };
 $('seek-bar').onchange = e => {
   seeking = false;

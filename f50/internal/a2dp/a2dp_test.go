@@ -111,13 +111,13 @@ func TestReadSBCFrameAndFalseSyncRecovery(t *testing.T) {
 }
 
 func TestAVRCPVolumeCapAndConversion(t *testing.T) {
-	if MaxRemoteVolume != 50 {
-		t.Fatalf("MaxRemoteVolume = %d, want 50", MaxRemoteVolume)
+	if MaxRemoteVolume != 60 {
+		t.Fatalf("MaxRemoteVolume = %d, want 60", MaxRemoteVolume)
 	}
-	// Remote writes must NEVER exceed 50% (63/127)
-	for _, req := range []int{50, 51, 60, 80, 100, 150} {
+	// Remote writes must NEVER exceed 60% (76/127)
+	for _, req := range []int{60, 61, 80, 100, 150} {
 		bt := percentToBTVol(req)
-		if bt > maxAVRCPVolume || bt > 63 {
+		if bt > maxAVRCPVolume || bt > 76 {
 			t.Fatalf("percentToBTVol(%d) = %d, exceeds safety cap %d", req, bt, maxAVRCPVolume)
 		}
 		if pct := btVolToPercent(bt); pct > MaxRemoteVolume {

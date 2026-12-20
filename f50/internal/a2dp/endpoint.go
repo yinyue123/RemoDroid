@@ -22,8 +22,8 @@ const (
 
 	// MaxRemoteVolume is the strict safety ceiling (0..100%) for any programmatic
 	// or Web UI volume write to the car. Higher volumes must be set manually on the car.
-	MaxRemoteVolume        = 50
-	maxAVRCPVolume  uint16 = 63 // floor(50 * 127 / 100) = 63 (~49.6%)
+	MaxRemoteVolume        = 60
+	maxAVRCPVolume  uint16 = 76 // floor(60 * 127 / 100) = 76 (~59.8%)
 	fallbackSoftVol        = 30 // safe default only for non-AVRCP sinks without hardware volume
 )
 
@@ -421,7 +421,7 @@ func (ep *Endpoint) Status() Status {
 	}
 }
 
-// SetVolume updates the playback volume via AVRCP (strictly capped at MaxRemoteVolume=50%).
+// SetVolume updates the playback volume via AVRCP (strictly capped at MaxRemoteVolume=60%).
 // Volumes above MaxRemoteVolume can only be adjusted manually on the car itself.
 func (ep *Endpoint) SetVolume(vol int) {
 	if vol < 0 {

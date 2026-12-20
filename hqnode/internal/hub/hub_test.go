@@ -56,7 +56,7 @@ func TestHubRemoteVolumeSyncAndSafetyCap(t *testing.T) {
 			"volume":            vol,
 			"volume_known":      known,
 			"avrcp_volume":      true,
-			"max_remote_volume": 50,
+			"max_remote_volume": 60,
 			"bt_connected":      true,
 			"a2dp_ready":        true,
 		}); err != nil {
@@ -101,14 +101,14 @@ func TestHubRemoteVolumeSyncAndSafetyCap(t *testing.T) {
 		t.Fatalf("muted car volume = %d, want 0", got)
 	}
 
-	// 4. Web UI requests 80% while car is at 0% -> MUST be clamped to 50%!
+	// 4. Web UI requests 80% while car is at 0% -> MUST be clamped to 60%!
 	h.Command("volume", 80)
 	cmd := readCmd()
-	if cmd["type"] != "set_volume" || int(cmd["volume"].(float64)) != 50 {
-		t.Fatalf("expected clamped set_volume=50, got %v", cmd)
+	if cmd["type"] != "set_volume" || int(cmd["volume"].(float64)) != 60 {
+		t.Fatalf("expected clamped set_volume=60, got %v", cmd)
 	}
-	if got := h.Snapshot().Volume; got != 50 {
-		t.Fatalf("snapshot volume after clamped write = %d, want 50", got)
+	if got := h.Snapshot().Volume; got != 60 {
+		t.Fatalf("snapshot volume after clamped write = %d, want 60", got)
 	}
 
 	// 5. User manually raises car volume on steering wheel to 70% -> Web UI reflects 70%.

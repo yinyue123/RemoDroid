@@ -16,7 +16,7 @@ import (
 
 // MaxRemoteDeviceVolume is the hard safety ceiling (0..100%) for Web UI volume control
 // on remote car/Bluetooth devices. Volumes above this must be adjusted manually on the car.
-const MaxRemoteDeviceVolume = 50
+const MaxRemoteDeviceVolume = 60
 
 type DeviceInfo struct {
 	ID              string `json:"id"`
