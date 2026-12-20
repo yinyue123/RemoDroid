@@ -29,8 +29,8 @@ const (
 	maxSBCFramesPkt      = 15
 	maxL2CAPMTU          = 672                    // fits in a single BT 2-DH5 packet for 2.4GHz Wi-Fi coexistence
 	musicHeadroom        = 0.82                   // ~ -1.7 dB headroom to prevent float->s16 & SBC subband clipping
-	jitterHeadstart      = 150 * time.Millisecond // pre-fill sink jitter buffer smoothly (at minPacketGap) to absorb RF retransmits
-	stallReanchor        = 250 * time.Millisecond // allow smooth catch-up refill after brief BT stalls; re-anchor only on long stalls
+	jitterHeadstart      = 320 * time.Millisecond // pre-fill sink jitter buffer smoothly (~15 AAC frames) to absorb armrest RF fades
+	stallReanchor        = 600 * time.Millisecond // allow smooth catch-up refill after RF fades; re-anchor only on long stalls
 	minPacketGap         = 4 * time.Millisecond   // never slam consecutive L2CAP packets back-to-back
 )
 
@@ -487,11 +487,11 @@ func (s *Streamer) LoadState() StreamLoad {
 	}
 }
 
-// newBufferedStreamReader prefetches up to ~2 MB (64 x 32 KB chunks) ahead of ffmpeg
+// newBufferedStreamReader prefetches up to ~6 MB (192 x 32 KB chunks, ~5 min of Opus) ahead of ffmpeg
 // while recording live bytes loaded and download speed for the Web UI progress bar.
 func (s *Streamer) newBufferedStreamReader(ctx context.Context, src io.Reader) io.Reader {
 	pr, pw := io.Pipe()
-	chunks := make(chan []byte, 64)
+	chunks := make(chan []byte, 192)
 
 	go func() {
 		defer close(chunks)
@@ -760,8 +760,9 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 		}
 	}
 	rawFD := int(fd)
-	sndTimeout := syscall.Timeval{Sec: 2, Usec: 0}
+	sndTimeout := syscall.Timeval{Sec: 4, Usec: 0}
 	_ = syscall.SetsockoptTimeval(rawFD, syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &sndTimeout)
+	_ = syscall.SetsockoptInt(rawFD, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 65536)
 
 	defer func() {
 		_ = syscall.Close(rawFD)
@@ -789,7 +790,7 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 		return s.streamAACLoop(streamCtx, streamCancel, cmd, stdout, stderrBuf, rawFD, writeMTU, sampleRate, bitrate, tier, initLQ, adaptive)
 	}
 
-	frameCh := make(chan sbcFrame, 256)
+	frameCh := make(chan sbcFrame, 512)
 	readErrCh := make(chan error, 1)
 	readerDone := make(chan struct{})
 	go func() {
@@ -832,9 +833,9 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 
 	// Prebuffer a small batch of SBC frames before anchoring the A2DP send clock so
 	// ffmpeg startup/probing latency never causes an initial L2CAP packet burst.
-	prebufTarget := 8
+	prebufTarget := 12
 	if stdin != nil {
-		prebufTarget = 24 // ~64-70 ms of SBC audio
+		prebufTarget = 48 // ~130 ms of SBC audio pre-encoded before anchoring clock
 	}
 	prebuf := make([]sbcFrame, 0, prebufTarget)
 	eof := false
@@ -1235,7 +1236,7 @@ func (s *Streamer) streamAACLoop(
 ) (bool, error) {
 	const aacFrameSamples = 1024
 
-	frameCh := make(chan []byte, 64)
+	frameCh := make(chan []byte, 256)
 	readErrCh := make(chan error, 1)
 	readerDone := make(chan struct{})
 	go func() {
@@ -1273,10 +1274,11 @@ func (s *Streamer) streamAACLoop(
 	}
 	maxPayload := mtu - rtpHeaderSize
 
-	// Prebuffer 6 AAC frames (~128 ms @ 48 kHz) before anchoring pacing clock.
-	prebuf := make([][]byte, 0, 6)
+	// Prebuffer 16 AAC frames (~340 ms @ 48 kHz) before anchoring pacing clock so the
+	// entire 320 ms sink jitter headstart is already encoded and ready to feed smoothly.
+	prebuf := make([][]byte, 0, 16)
 	eof := false
-	for len(prebuf) < 6 {
+	for len(prebuf) < 16 {
 		select {
 		case <-streamCtx.Done():
 			return false, nil
