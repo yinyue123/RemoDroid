@@ -160,8 +160,51 @@ func NewHub(cacheMgr *cache.Manager, stateFile string) *Hub {
 	h.loadState()
 	if cacheMgr != nil {
 		cacheMgr.SetOnProgress(h.onCacheProgress)
+		go h.fillMissingDurations()
 	}
 	return h
+}
+
+// UpdateTrackDuration fills in missing (<=0) duration for any matching track in the queue
+// once ffprobe resolves the real length of the cached audio file.
+func (h *Hub) UpdateTrackDuration(videoID string, durationSec int) {
+	if videoID == "" || durationSec <= 0 {
+		return
+	}
+	h.mu.Lock()
+	changed := false
+	for i := range h.queue {
+		if h.queue[i].ID == videoID && h.queue[i].Duration <= 0 {
+			h.queue[i].Duration = durationSec
+			changed = true
+		}
+	}
+	if changed {
+		h.saveStateLocked()
+		h.broadcastLocked()
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) fillMissingDurations() {
+	if h.cacheMgr == nil {
+		return
+	}
+	h.mu.Lock()
+	var ids []string
+	seen := map[string]bool{}
+	for _, t := range h.queue {
+		if t.ID != "" && t.Duration <= 0 && !seen[t.ID] {
+			seen[t.ID] = true
+			ids = append(ids, t.ID)
+		}
+	}
+	h.mu.Unlock()
+	for _, id := range ids {
+		if d := h.cacheMgr.DurationForCached(id); d > 0 {
+			h.UpdateTrackDuration(id, d)
+		}
+	}
 }
 
 func (h *Hub) onCacheProgress(p cache.DownloadProgress) {
@@ -661,6 +704,7 @@ func (h *Hub) SetQueue(tracks []ytm.Track, startIndex int) {
 	h.broadcastLocked()
 	h.mu.Unlock()
 
+	go h.fillMissingDurations()
 	if startIndex >= 0 {
 		h.PlayIndex(startIndex, 0)
 	}
@@ -676,6 +720,7 @@ func (h *Hub) AppendQueue(tracks []ytm.Track) {
 	h.saveStateLocked()
 	h.broadcastLocked()
 	h.mu.Unlock()
+	go h.fillMissingDurations()
 }
 
 func (h *Hub) ClearQueue() {
@@ -705,6 +750,13 @@ func (h *Hub) PlayIndex(idx, startSec int) {
 	h.status = "playing"
 	h.saveStateLocked()
 	track := h.queue[idx]
+	if track.Duration <= 0 && h.cacheMgr != nil {
+		if d := h.cacheMgr.DurationForCached(track.ID); d > 0 {
+			h.queue[idx].Duration = d
+			track.Duration = d
+			h.saveStateLocked()
+		}
+	}
 	target := h.target
 	var dc *deviceConn
 	if target != "web" {

@@ -46,6 +46,7 @@ type Manager struct {
 	mu         sync.Mutex
 	inFlight   map[string]*inflight
 	progress   map[string]DownloadProgress
+	durations  map[string]int
 	onProgress func(DownloadProgress)
 }
 
@@ -111,7 +112,60 @@ func NewManager(dir string, maxMB int, cookiesPath string) *Manager {
 		ytdlpBin:    "yt-dlp",
 		inFlight:    map[string]*inflight{},
 		progress:    map[string]DownloadProgress{},
+		durations:   map[string]int{},
 	}
+}
+
+// ProbeDurationForID returns the duration in whole seconds of a cached audio file using ffprobe,
+// memoizing the result per videoID so subsequent calls are instant.
+func (m *Manager) ProbeDurationForID(videoID, filePath string) int {
+	if videoID == "" || filePath == "" {
+		return 0
+	}
+	m.mu.Lock()
+	if d, ok := m.durations[videoID]; ok && d > 0 {
+		m.mu.Unlock()
+		return d
+	}
+	m.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ffprobe",
+		"-v", "error",
+		"-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		filePath,
+	).Output()
+	if err != nil {
+		return 0
+	}
+	sec := int(math.Round(float64(parseYTDLPInt(string(out)))))
+	if sec <= 0 {
+		return 0
+	}
+	m.mu.Lock()
+	m.durations[videoID] = sec
+	m.mu.Unlock()
+	return sec
+}
+
+// DurationForCached returns the duration (seconds) if videoID is already cached on disk.
+func (m *Manager) DurationForCached(videoID string) int {
+	if !ytm.ValidVideoID(videoID) {
+		return 0
+	}
+	m.mu.Lock()
+	if d, ok := m.durations[videoID]; ok && d > 0 {
+		m.mu.Unlock()
+		return d
+	}
+	m.mu.Unlock()
+	p := m.findCached(videoID)
+	if p == "" {
+		return 0
+	}
+	return m.ProbeDurationForID(videoID, p)
 }
 
 func (m *Manager) findCached(videoID string) string {

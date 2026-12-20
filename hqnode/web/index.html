@@ -816,6 +816,7 @@ let currentTrackLoaded = '';
 let likedTracks = [];
 let currentPlaylistTracks = [];
 let seeking = false;
+let seekLockUntil = 0;
 let volDragging = false;
 let volPopOpen = false;
 let qualPopOpen = false;
@@ -1008,7 +1009,12 @@ function loadViewState() {
 
 function fmtTime(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
-  const m = Math.floor(sec / 60), s = sec % 60;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) {
+    return h + ':' + (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+  }
   return m + ':' + (s < 10 ? '0' : '') + s;
 }
 
@@ -1133,12 +1139,13 @@ function syncAudioWithState() {
       }
       $('np-img').style.visibility = 'visible';
     }
-    $('tot-time').textContent = fmtTime(cur.duration);
-    if (!seeking) {
-      $('seek-bar').max = Math.max(1, cur.duration || 100);
+    $('tot-time').textContent = cur.duration > 0 ? fmtTime(cur.duration) : '--:--';
+    if (!seeking && Date.now() >= seekLockUntil) {
+      const pos = state.position || 0;
+      $('seek-bar').max = Math.max(1, cur.duration || Math.max(100, pos + 60));
       if (state.target !== 'web') {
-        $('seek-bar').value = state.position || 0;
-        $('cur-time').textContent = fmtTime(state.position || 0);
+        $('seek-bar').value = pos;
+        $('cur-time').textContent = fmtTime(pos);
       }
     }
   } else {
@@ -1822,9 +1829,16 @@ $('seek-bar').oninput = () => { seeking = true; $('cur-time').textContent = fmtT
 $('seek-bar').onchange = e => {
   seeking = false;
   const pos = parseInt(e.target.value, 10);
+  if (isNaN(pos)) return;
+  seekLockUntil = Date.now() + 1800;
+  $('cur-time').textContent = fmtTime(pos);
+  renderSeekProgress();
   if (state.target === 'web') {
     audio.currentTime = pos;
   } else {
+    state.position = pos;
+    remotePosBase = pos;
+    remotePosAt = Date.now();
     api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'seek', value: pos }) }).catch(() => {});
   }
 };

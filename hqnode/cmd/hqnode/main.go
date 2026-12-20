@@ -1024,6 +1024,11 @@ func main() {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
 		}
+		go func(id, fp string) {
+			if d := cacheMgr.ProbeDurationForID(id, fp); d > 0 {
+				playHub.UpdateTrackDuration(id, d)
+			}
+		}(vid, filePath)
 
 		startSec, _ := strconv.Atoi(r.URL.Query().Get("start"))
 		if startSec > 0 {
