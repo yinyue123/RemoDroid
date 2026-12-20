@@ -231,7 +231,17 @@
     font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: var(--muted);
   }
   .pill.online { background: rgba(34,197,94,0.16); color: var(--green); }
-  #target-select.online { border-color: #1f4d34; background: #13281d; color: #4ade80; font-weight: 600; }
+  .target-btn {
+    width: 30px; height: 30px; padding: 0; border-radius: 8px;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+  .target-btn.ready { border-color: #22c55e; color: #4ade80; background: #13281d; }
+  .target-btn.warn { border-color: #d97706; color: #fbbf24; background: rgba(217,119,6,0.14); }
+  .target-btn.offline { border-color: #dc2626; color: #f87171; background: rgba(220,38,38,0.14); }
+  .target-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--muted); }
+  .target-dot.ready { background: #4ade80; box-shadow: 0 0 8px rgba(74,222,128,0.55); }
+  .target-dot.warn { background: #fbbf24; }
   .lock-btn {
     width: 30px; height: 30px; padding: 0; border-radius: 8px;
     display: none; align-items: center; justify-content: center; flex-shrink: 0;
@@ -459,8 +469,7 @@
     .controls { gap: 6px; }
     .controls button.btn { width: 34px; height: 34px; }
     .controls button.btn.primary { width: 38px; height: 38px; }
-    .target-box { width: 100%; justify-content: space-between; gap: 8px; }
-    .target-box #target-select { flex: 1; min-width: 0; }
+    .target-box { width: 100%; justify-content: flex-end; gap: 8px; }
     .target-box #vol-bar { width: 72px !important; }
     .track { padding: 7px 8px; gap: 10px; }
     .track img { width: 42px; height: 42px; }
@@ -698,9 +707,9 @@
       </div>
 
       <div class="target-box">
-        <select id="target-select" style="padding:6px 10px;font-size:12px;">
-          <option value="web">This Browser</option>
-        </select>
+        <button id="target-btn" class="btn sm target-btn" type="button" title="Output Device" aria-label="Output Device">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5l11 11L12 23V1l5.5 5.5-11 11"/></svg>
+        </button>
         <button id="btn-lock-remote" class="btn sm lock-btn" title="Lock Screen Remote (iOS/Mobile)" aria-label="Lock Screen Remote">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
         </button>
@@ -777,6 +786,14 @@
   </div>
 </div>
 
+<div id="target-popover" class="qual-popover" role="dialog" aria-label="Output Device">
+  <div class="qual-pop-head">
+    <strong>Output Device</strong>
+    <span id="target-pop-live" class="qual-pop-live">This Browser</span>
+  </div>
+  <div id="target-opts" class="qual-opts"></div>
+</div>
+
 <div id="auth-modal" class="modal-bg">
   <div class="modal">
     <h3 style="margin-top:0;">HQNode Access Token</h3>
@@ -802,6 +819,8 @@ let seeking = false;
 let volDragging = false;
 let volPopOpen = false;
 let qualPopOpen = false;
+let targetPopOpen = false;
+let targetPopTimer = null;
 let volPopTimer = null;
 let volSendThrottleTimer = null;
 let volPendingVal = null;
@@ -1100,20 +1119,8 @@ function syncAudioWithState() {
   const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
   $('q-count').textContent = state.queue.length;
 
-  // Update target dropdown (combines device status + selector in one control)
-  const sel = $('target-select');
-  sel.innerHTML = '<option value="web">This Browser</option>';
-  (state.devices || []).forEach(d => {
-    const opt = document.createElement('option');
-    opt.value = d.id;
-    const isReady = d.net_mode === 'airplay' || !!d.a2dp_ready;
-    const tag = d.net_mode === 'airplay' ? 'AirPlay' : (d.a2dp_ready ? 'Ready' : 'Online');
-    opt.textContent = `${isReady ? '●' : '○'} ${d.name} (${tag})`;
-    sel.appendChild(opt);
-  });
-  sel.value = state.target || 'web';
-  const activeDev = (state.devices || []).find(d => d.id === state.target);
-  sel.classList.toggle('online', !!(activeDev && (activeDev.net_mode === 'airplay' || activeDev.a2dp_ready)));
+  // Update compact output device icon button + popover list
+  renderTargetControl();
 
   if (cur) {
     $('np-title').textContent = cur.title;
@@ -1364,11 +1371,103 @@ $('btn-prev').onclick = () => {
   primeRemoteAudio();
   api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'prev' }) }).catch(e => showNotice(e.message, true));
 };
-$('target-select').onchange = e => {
-  api('/api/player/target', { method: 'POST', body: JSON.stringify({ target: e.target.value }) })
-    .then(st => { state = st; syncAudioWithState(); })
-    .catch(err => showNotice(err.message, true));
-};
+const ICON_BT_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5l11 11L12 23V1l5.5 5.5-11 11"/></svg>';
+const ICON_WEB_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>';
+
+function renderTargetControl() {
+  const btn = $('target-btn');
+  const devices = state.devices || [];
+  const activeTarget = state.target || 'web';
+  const activeDev = devices.find(d => d.id === activeTarget);
+
+  btn.classList.remove('ready', 'warn', 'offline');
+  if (activeTarget === 'web') {
+    btn.innerHTML = ICON_WEB_SVG;
+    btn.title = 'Output: This Browser (click to switch)';
+    $('target-pop-live').textContent = 'This Browser';
+  } else if (activeDev) {
+    btn.innerHTML = ICON_BT_SVG;
+    const isReady = activeDev.net_mode === 'airplay' || !!activeDev.a2dp_ready;
+    btn.classList.add(isReady ? 'ready' : 'warn');
+    const tag = activeDev.net_mode === 'airplay' ? 'AirPlay Ready' : (activeDev.a2dp_ready ? 'A2DP Ready' : 'Waiting for BT');
+    btn.title = `Output: ${activeDev.name} (${tag})`;
+    $('target-pop-live').textContent = `${activeDev.name} · ${tag}`;
+  } else {
+    btn.innerHTML = ICON_BT_SVG;
+    btn.classList.add('offline');
+    btn.title = 'Output device offline (click to switch)';
+    $('target-pop-live').textContent = 'Device Offline';
+  }
+
+  const opts = $('target-opts');
+  if (!opts) return;
+  opts.innerHTML = '';
+
+  const addOpt = (id, name, desc, dotCls) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'qual-opt' + (activeTarget === id ? ' active' : '');
+    b.innerHTML = `<div style="display:flex;align-items:center;gap:10px;min-width:0;">` +
+      `<span class="target-dot ${dotCls}"></span>` +
+      `<div style="min-width:0;"><div class="qual-opt-name">${esc(name)}</div><div class="qual-opt-desc">${esc(desc)}</div></div>` +
+      `</div><span class="qual-opt-check">ON</span>`;
+    b.onclick = () => {
+      closeTargetPopover();
+      api('/api/player/target', { method: 'POST', body: JSON.stringify({ target: id }) })
+        .then(st => {
+          state = st;
+          syncAudioWithState();
+          showNotice(`Output: ${name}`);
+        })
+        .catch(err => showNotice(err.message, true));
+    };
+    opts.appendChild(b);
+  };
+
+  devices.forEach(d => {
+    const isReady = d.net_mode === 'airplay' || !!d.a2dp_ready;
+    let desc = d.net_mode === 'airplay' ? 'AirPlay Ready' : (d.a2dp_ready ? 'Bluetooth A2DP Ready' : 'Online · Waiting for Bluetooth');
+    if (d.a2dp_ready && d.sample_rate > 0) {
+      const sr = fmtSampleRate(d.sample_rate);
+      const codec = (d.codec || 'sbc').toUpperCase();
+      desc = `A2DP Ready · ${sr} ${codec}`;
+    }
+    addOpt(d.id, d.name, desc, isReady ? 'ready' : 'warn');
+  });
+  addOpt('web', 'This Browser', 'Play audio on this device', activeTarget === 'web' ? 'ready' : '');
+}
+
+function openTargetPopover() {
+  closeVolPopover();
+  closeQualPopover();
+  const pop = $('target-popover');
+  const pb = document.querySelector('.player-bar');
+  const pbH = pb ? pb.getBoundingClientRect().height : 96;
+  pop.style.bottom = Math.round(pbH + 12) + 'px';
+  renderTargetControl();
+  targetPopOpen = true;
+  pop.classList.add('open');
+  if (targetPopTimer) clearTimeout(targetPopTimer);
+  targetPopTimer = setTimeout(closeTargetPopover, 10000);
+}
+
+function closeTargetPopover() {
+  if (!targetPopOpen) return;
+  targetPopOpen = false;
+  if (targetPopTimer) { clearTimeout(targetPopTimer); targetPopTimer = null; }
+  $('target-popover').classList.remove('open');
+}
+
+$('target-btn').addEventListener('click', e => {
+  e.stopPropagation();
+  if (targetPopOpen) closeTargetPopover();
+  else openTargetPopover();
+});
+$('target-popover').addEventListener('pointerdown', e => {
+  e.stopPropagation();
+  if (targetPopTimer) clearTimeout(targetPopTimer);
+  if (targetPopOpen) targetPopTimer = setTimeout(closeTargetPopover, 10000);
+});
 function getRemoteVolCap() {
   return state.target !== 'web' ? Math.min(60, state.max_remote_volume || 60) : 100;
 }
@@ -1424,6 +1523,8 @@ function resetVolPopTimer() {
 }
 
 function openVolPopover() {
+  closeQualPopover();
+  closeTargetPopover();
   const pop = $('vol-popover');
   const pb = document.querySelector('.player-bar');
   const pbH = pb ? pb.getBoundingClientRect().height : 96;
@@ -1629,6 +1730,7 @@ function renderAudioQuality() {
 
 function openQualPopover() {
   closeVolPopover();
+  closeTargetPopover();
   const pop = $('qual-popover');
   const pb = document.querySelector('.player-bar');
   const pbH = pb ? pb.getBoundingClientRect().height : 96;
@@ -1676,11 +1778,15 @@ document.addEventListener('pointerdown', e => {
   if (qualPopOpen && !$('qual-popover').contains(e.target) && !$('qual-btn').contains(e.target)) {
     closeQualPopover();
   }
+  if (targetPopOpen && !$('target-popover').contains(e.target) && !$('target-btn').contains(e.target)) {
+    closeTargetPopover();
+  }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     if (volPopOpen) closeVolPopover();
     if (qualPopOpen) closeQualPopover();
+    if (targetPopOpen) closeTargetPopover();
   }
 });
 $('seek-bar').oninput = () => { seeking = true; $('cur-time').textContent = fmtTime($('seek-bar').value); renderSeekProgress(); };
