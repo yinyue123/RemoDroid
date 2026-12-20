@@ -100,6 +100,11 @@ func NewClient(ep *a2dp.Endpoint, pbap *phone.PBAPServer, getNetMode func() stri
 		},
 	}
 	c.avrcp = a2dp.NewAVRCPPlayer(c.SendRemoteControl)
+	if ep != nil {
+		ep.SetOnVolumeChanged(func(vol int) {
+			c.pushState()
+		})
+	}
 	c.loadConfig()
 	c.loadCachedCatalog()
 	c.loadCachedCalls()
@@ -305,14 +310,17 @@ func (c *Client) pushState() {
 	}
 
 	_ = c.sendJSON(map[string]any{
-		"type":         "state",
-		"status":       status,
-		"track_id":     trackID,
-		"position":     pos,
-		"volume":       epSt.Volume,
-		"bt_connected": epSt.Connected,
-		"a2dp_ready":   epSt.Connected,
-		"net_mode":     netMode,
+		"type":              "state",
+		"status":            status,
+		"track_id":          trackID,
+		"position":          pos,
+		"volume":            epSt.Volume,
+		"volume_known":      epSt.VolumeKnown,
+		"avrcp_volume":      epSt.AVRCPVolume,
+		"max_remote_volume": epSt.MaxRemoteVolume,
+		"bt_connected":      epSt.Connected,
+		"a2dp_ready":        epSt.Connected,
+		"net_mode":          netMode,
 	})
 }
 

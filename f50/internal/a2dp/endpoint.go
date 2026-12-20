@@ -3,6 +3,7 @@ package a2dp
 import (
 	"fmt"
 	"log"
+	"math"
 	"os/exec"
 	"strings"
 	"sync"
@@ -18,6 +19,12 @@ const (
 	endpointPath       = dbus.ObjectPath("/org/f50bt/a2dp/source")
 	a2dpSourceUUID     = "0000110a-0000-1000-8000-00805f9b34fb"
 	sbcCodecID     byte = 0x00
+
+	// MaxRemoteVolume is the strict safety ceiling (0..100%) for any programmatic
+	// or Web UI volume write to the car. Higher volumes must be set manually on the car.
+	MaxRemoteVolume        = 50
+	maxAVRCPVolume  uint16 = 63 // floor(50 * 127 / 100) = 63 (~49.6%)
+	fallbackSoftVol        = 30 // safe default only for non-AVRCP sinks without hardware volume
 )
 
 const endpointIntrospectXML = `
@@ -41,28 +48,34 @@ const endpointIntrospectXML = `
 
 // Status describes the current BlueZ A2DP Audio Source state.
 type Status struct {
-	Registered  bool   `json:"registered"`
-	Connected   bool   `json:"connected"`
-	Transport   string `json:"transport"`
-	DeviceMAC   string `json:"device_mac"`
-	SampleRate  int    `json:"sample_rate"`
-	MaxBitpool  int    `json:"max_bitpool"`
-	Volume      int    `json:"volume"`
-	Streaming   bool   `json:"streaming"`
+	Registered      bool   `json:"registered"`
+	Connected       bool   `json:"connected"`
+	Transport       string `json:"transport"`
+	DeviceMAC       string `json:"device_mac"`
+	SampleRate      int    `json:"sample_rate"`
+	MaxBitpool      int    `json:"max_bitpool"`
+	Volume          int    `json:"volume"`
+	VolumeKnown     bool   `json:"volume_known"`
+	AVRCPVolume     bool   `json:"avrcp_volume"`
+	MaxRemoteVolume int    `json:"max_remote_volume"`
+	Streaming       bool   `json:"streaming"`
 }
 
 // Endpoint implements org.bluez.MediaEndpoint1 for A2DP SBC Audio Source.
 type Endpoint struct {
-	mu            sync.Mutex
-	conn          *dbus.Conn
-	registered    bool
-	transportPath dbus.ObjectPath
-	deviceMAC     string
-	sampleRate    int
-	maxBitpool    int
-	volume        int
-	streamer      *Streamer
-	onConnected   func(mac string)
+	mu              sync.Mutex
+	conn            *dbus.Conn
+	registered      bool
+	transportPath   dbus.ObjectPath
+	deviceMAC       string
+	sampleRate      int
+	maxBitpool      int
+	volume          int
+	volumeKnown     bool
+	avrcpVolume     bool
+	streamer        *Streamer
+	onConnected     func(mac string)
+	onVolumeChanged func(vol int)
 }
 
 // SetOnConnected registers a callback invoked asynchronously whenever an A2DP sink connects.
@@ -72,12 +85,20 @@ func (ep *Endpoint) SetOnConnected(fn func(mac string)) {
 	ep.mu.Unlock()
 }
 
+// SetOnVolumeChanged registers a callback invoked asynchronously whenever the
+// connected car/sink reports a new AVRCP volume level.
+func (ep *Endpoint) SetOnVolumeChanged(fn func(vol int)) {
+	ep.mu.Lock()
+	ep.onVolumeChanged = fn
+	ep.mu.Unlock()
+}
+
 // NewEndpoint connects to the system D-Bus and registers the BlueZ A2DP Source endpoint.
 func NewEndpoint() *Endpoint {
 	ep := &Endpoint{
 		sampleRate: 44100,
 		maxBitpool: 53,
-		volume:     80,
+		volume:     0,
 	}
 	ep.streamer = NewStreamer(ep)
 	go ep.registerLoop()
@@ -143,6 +164,7 @@ func (ep *Endpoint) tryRegister() error {
 	ep.registered = true
 	ep.mu.Unlock()
 	log.Printf("a2dp: registered BlueZ A2DP Source (SBC) endpoint at %s", endpointPath)
+	go ep.syncExistingTransportVolume()
 	return nil
 }
 
@@ -158,22 +180,59 @@ func (ep *Endpoint) watchBlueZRestart() {
 		dbus.WithMatchMember("NameOwnerChanged"),
 		dbus.WithMatchArg(0, bluezService),
 	)
-	ch := make(chan *dbus.Signal, 8)
+	_ = conn.AddMatchSignal(
+		dbus.WithMatchInterface("org.freedesktop.DBus.Properties"),
+		dbus.WithMatchMember("PropertiesChanged"),
+		dbus.WithMatchArg(0, "org.bluez.MediaTransport1"),
+	)
+	ch := make(chan *dbus.Signal, 32)
 	conn.Signal(ch)
 	defer conn.RemoveSignal(ch)
 
 	for sig := range ch {
-		if sig.Name == "org.freedesktop.DBus.NameOwnerChanged" && len(sig.Body) >= 3 {
-			newOwner, _ := sig.Body[2].(string)
-			if newOwner != "" {
-				log.Printf("a2dp: BlueZ restarted, re-registering A2DP endpoint")
-				ep.mu.Lock()
-				ep.registered = false
-				ep.transportPath = ""
-				ep.deviceMAC = ""
-				ep.mu.Unlock()
-				return
+		switch sig.Name {
+		case "org.freedesktop.DBus.NameOwnerChanged":
+			if len(sig.Body) >= 3 {
+				newOwner, _ := sig.Body[2].(string)
+				if newOwner != "" {
+					log.Printf("a2dp: BlueZ restarted, re-registering A2DP endpoint")
+					ep.mu.Lock()
+					ep.registered = false
+					ep.transportPath = ""
+					ep.deviceMAC = ""
+					ep.volumeKnown = false
+					ep.avrcpVolume = false
+					ep.mu.Unlock()
+					return
+				}
 			}
+		case "org.freedesktop.DBus.Properties.PropertiesChanged":
+			if len(sig.Body) < 2 {
+				continue
+			}
+			iface, _ := sig.Body[0].(string)
+			if iface != "org.bluez.MediaTransport1" {
+				continue
+			}
+			changed, ok := sig.Body[1].(map[string]dbus.Variant)
+			if !ok {
+				continue
+			}
+			v, hasVol := changed["Volume"]
+			if !hasVol {
+				continue
+			}
+			btVol, ok := parseDBusUint16(v.Value())
+			if !ok {
+				continue
+			}
+			ep.mu.Lock()
+			activePath := ep.transportPath
+			ep.mu.Unlock()
+			if activePath != "" && sig.Path != activePath {
+				continue
+			}
+			ep.applyCarAVRCPVolume(btVol, "signal")
 		}
 	}
 }
@@ -292,10 +351,19 @@ func (ep *Endpoint) SetConfiguration(transport dbus.ObjectPath, properties map[s
 	ep.deviceMAC = devMAC
 	ep.sampleRate = sampleRate
 	ep.maxBitpool = maxBitpool
+	ep.volumeKnown = false
+	ep.avrcpVolume = false
 	onConn := ep.onConnected
 	ep.mu.Unlock()
 
+	if v, ok := properties["Volume"]; ok {
+		if btVol, ok := parseDBusUint16(v.Value()); ok {
+			ep.applyCarAVRCPVolume(btVol, "SetConfiguration")
+		}
+	}
+
 	log.Printf("a2dp: SetConfiguration transport=%s device=%s cfg=%s rate=%d maxBitpool=%d", transport, devMAC, cfgHex, sampleRate, maxBitpool)
+	go ep.syncVolumeFromTransport(transport)
 	go optimizeBTRadio(true)
 	if onConn != nil {
 		go onConn(devMAC)
@@ -312,6 +380,8 @@ func (ep *Endpoint) ClearConfiguration(transport dbus.ObjectPath) *dbus.Error {
 	if ep.transportPath == transport {
 		ep.transportPath = ""
 		ep.deviceMAC = ""
+		ep.volumeKnown = false
+		ep.avrcpVolume = false
 	}
 	ep.mu.Unlock()
 	go optimizeBTRadio(false)
@@ -326,6 +396,8 @@ func (ep *Endpoint) Release() *dbus.Error {
 	ep.registered = false
 	ep.transportPath = ""
 	ep.deviceMAC = ""
+	ep.volumeKnown = false
+	ep.avrcpVolume = false
 	ep.mu.Unlock()
 	return nil
 }
@@ -335,37 +407,198 @@ func (ep *Endpoint) Status() Status {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 	return Status{
-		Registered: ep.registered,
-		Connected:  ep.transportPath != "",
-		Transport:  string(ep.transportPath),
-		DeviceMAC:  ep.deviceMAC,
-		SampleRate: ep.sampleRate,
-		MaxBitpool: ep.maxBitpool,
-		Volume:     ep.volume,
-		Streaming:  ep.streamer.IsStreaming(),
+		Registered:      ep.registered,
+		Connected:       ep.transportPath != "",
+		Transport:       string(ep.transportPath),
+		DeviceMAC:       ep.deviceMAC,
+		SampleRate:      ep.sampleRate,
+		MaxBitpool:      ep.maxBitpool,
+		Volume:          ep.volume,
+		VolumeKnown:     ep.volumeKnown,
+		AVRCPVolume:     ep.avrcpVolume,
+		MaxRemoteVolume: MaxRemoteVolume,
+		Streaming:       ep.streamer.IsStreaming(),
 	}
 }
 
-// SetVolume updates the playback volume (0..100) and pushes AVRCP volume if supported.
+// SetVolume updates the playback volume via AVRCP (strictly capped at MaxRemoteVolume=50%).
+// Volumes above MaxRemoteVolume can only be adjusted manually on the car itself.
 func (ep *Endpoint) SetVolume(vol int) {
 	if vol < 0 {
 		vol = 0
 	}
-	if vol > 100 {
-		vol = 100
+	if vol > MaxRemoteVolume {
+		log.Printf("a2dp: SetVolume(%d) clamped to safety cap %d%%", vol, MaxRemoteVolume)
+		vol = MaxRemoteVolume
 	}
+	btVol := percentToBTVol(vol)
+	if btVol > maxAVRCPVolume {
+		btVol = maxAVRCPVolume
+	}
+
 	ep.mu.Lock()
-	ep.volume = vol
 	conn := ep.conn
 	tPath := ep.transportPath
+	hasAVRCP := ep.avrcpVolume
 	ep.mu.Unlock()
 
-	// Also attempt to set BlueZ MediaTransport1.Volume (0..127) if supported by the sink.
 	if conn != nil && tPath != "" {
-		btVol := uint16(vol * 127 / 100)
 		obj := conn.Object(bluezService, tPath)
-		_ = obj.SetProperty("org.bluez.MediaTransport1.Volume", dbus.MakeVariant(btVol))
+		if err := obj.SetProperty("org.bluez.MediaTransport1.Volume", dbus.MakeVariant(btVol)); err != nil {
+			log.Printf("a2dp: set AVRCP volume %d%% (bt=%d/127) on %s failed: %v", vol, btVol, tPath, err)
+			if !hasAVRCP {
+				ep.mu.Lock()
+				ep.volume = vol
+				ep.volumeKnown = true
+				ep.mu.Unlock()
+			}
+			return
+		}
+		syncedPct := btVolToPercent(btVol)
+		ep.mu.Lock()
+		ep.volume = syncedPct
+		ep.volumeKnown = true
+		ep.avrcpVolume = true
+		ep.mu.Unlock()
+		log.Printf("a2dp: set AVRCP volume -> %d%% (bt=%d/127) on %s ok", syncedPct, btVol, tPath)
+		return
 	}
+
+	// No active transport: never push anything to car; only keep safe fallback for non-AVRCP use.
+	log.Printf("a2dp: SetVolume(%d) ignored for AVRCP (no active transport)", vol)
+}
+
+func (ep *Endpoint) applyCarAVRCPVolume(btVol uint16, source string) {
+	pct := btVolToPercent(btVol)
+	ep.mu.Lock()
+	prev := ep.volume
+	wasKnown := ep.volumeKnown
+	ep.volume = pct
+	ep.volumeKnown = true
+	ep.avrcpVolume = true
+	cb := ep.onVolumeChanged
+	ep.mu.Unlock()
+
+	if !wasKnown || prev != pct {
+		log.Printf("a2dp: synced car AVRCP volume (%s) -> %d%% (bt=%d/127)", source, pct, btVol)
+		if cb != nil {
+			go cb(pct)
+		}
+	}
+}
+
+func (ep *Endpoint) readTransportVolume(tPath dbus.ObjectPath) (uint16, bool) {
+	ep.mu.Lock()
+	conn := ep.conn
+	ep.mu.Unlock()
+	if conn == nil || tPath == "" {
+		return 0, false
+	}
+	v, err := conn.Object(bluezService, tPath).GetProperty("org.bluez.MediaTransport1.Volume")
+	if err != nil {
+		return 0, false
+	}
+	return parseDBusUint16(v.Value())
+}
+
+// syncVolumeFromTransport pulls the car's current AVRCP volume after connect without writing anything back.
+func (ep *Endpoint) syncVolumeFromTransport(transport dbus.ObjectPath) {
+	delays := []time.Duration{0, 600 * time.Millisecond, 1500 * time.Millisecond, 3500 * time.Millisecond}
+	for _, d := range delays {
+		if d > 0 {
+			time.Sleep(d)
+		}
+		ep.mu.Lock()
+		cur := ep.transportPath
+		ep.mu.Unlock()
+		if cur != transport {
+			return
+		}
+		if btVol, ok := ep.readTransportVolume(transport); ok {
+			ep.applyCarAVRCPVolume(btVol, "pull")
+			// Do one more check after initial connect if this was the immediate 0ms read,
+			// since AVRCP sometimes finishes syncing the car's actual volume shortly after A2DP.
+			if d > 0 {
+				return
+			}
+		}
+	}
+}
+
+// syncExistingTransportVolume checks BlueZ on startup for any already-connected A2DP Source transport
+// and pulls the car's volume into F50/Web UI (read-only; never writes volume to the car).
+func (ep *Endpoint) syncExistingTransportVolume() {
+	ep.mu.Lock()
+	conn := ep.conn
+	ep.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	var objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant
+	if err := conn.Object(bluezService, "/").Call("org.freedesktop.DBus.ObjectManager.GetManagedObjects", 0).Store(&objs); err != nil {
+		return
+	}
+	for path, ifaces := range objs {
+		mt, ok := ifaces["org.bluez.MediaTransport1"]
+		if !ok {
+			continue
+		}
+		if uv, ok := mt["UUID"]; ok {
+			if u, _ := uv.Value().(string); !strings.EqualFold(u, a2dpSourceUUID) {
+				continue
+			}
+		}
+		if vv, ok := mt["Volume"]; ok {
+			if btVol, ok := parseDBusUint16(vv.Value()); ok {
+				ep.mu.Lock()
+				if ep.transportPath == "" || ep.transportPath == path {
+					ep.mu.Unlock()
+					ep.applyCarAVRCPVolume(btVol, "startup")
+					return
+				}
+				ep.mu.Unlock()
+			}
+		}
+	}
+}
+
+func btVolToPercent(bt uint16) int {
+	if bt > 127 {
+		bt = 127
+	}
+	return int(math.Round(float64(bt) * 100.0 / 127.0))
+}
+
+func percentToBTVol(pct int) uint16 {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > MaxRemoteVolume {
+		pct = MaxRemoteVolume
+	}
+	bt := uint16(math.Round(float64(pct) * 127.0 / 100.0))
+	if bt > maxAVRCPVolume {
+		bt = maxAVRCPVolume
+	}
+	return bt
+}
+
+func parseDBusUint16(v any) (uint16, bool) {
+	switch n := v.(type) {
+	case uint16:
+		return n, true
+	case uint32:
+		if n <= 0xffff {
+			return uint16(n), true
+		}
+	case int32:
+		if n >= 0 && n <= 0xffff {
+			return uint16(n), true
+		}
+	case uint8:
+		return uint16(n), true
+	}
+	return 0, false
 }
 
 // PlayTestChime streams a short 3-tone chime to the connected A2DP sink.
@@ -412,6 +645,32 @@ func (ep *Endpoint) transportInfo() (*dbus.Conn, dbus.ObjectPath, int, int, int,
 		return nil, "", 0, 0, 0, fmt.Errorf("no A2DP audio device connected")
 	}
 	return ep.conn, ep.transportPath, ep.sampleRate, ep.maxBitpool, ep.volume, nil
+}
+
+// streamVolumeGain returns the PCM gain for ffmpeg:
+//   - When AVRCP hardware volume is active (e.g. Tesla), keep clean unity*musicHeadroom
+//     so audio is never double-attenuated while the car amp controls volume.
+//   - For legacy sinks without AVRCP volume, scale PCM using the safe software volume (<= MaxRemoteVolume).
+func (ep *Endpoint) streamVolumeGain(baseScale float64) float64 {
+	ep.mu.Lock()
+	avrcp := ep.avrcpVolume
+	vol := ep.volume
+	known := ep.volumeKnown
+	ep.mu.Unlock()
+
+	if avrcp {
+		return baseScale
+	}
+	if !known {
+		vol = fallbackSoftVol
+	}
+	if vol < 0 {
+		vol = 0
+	}
+	if vol > MaxRemoteVolume {
+		vol = MaxRemoteVolume
+	}
+	return float64(vol) / 100.0 * baseScale
 }
 
 func (ep *Endpoint) deviceMACAddr() string {

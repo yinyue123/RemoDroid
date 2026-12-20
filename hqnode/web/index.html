@@ -164,6 +164,9 @@
   .now-playing .np-artist { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .controls { display: flex; align-items: center; gap: 8px; }
   .target-box { display: flex; align-items: center; gap: 8px; }
+  .vol-wrap { display: inline-flex; align-items: center; gap: 5px; }
+  .vol-pct { font-size: 11px; color: var(--muted); min-width: 28px; text-align: right; font-variant-numeric: tabular-nums; }
+  .vol-pct.manual-high { color: #fbbf24; font-weight: 600; }
   .pill {
     font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: var(--muted);
   }
@@ -319,7 +322,7 @@
     .controls button.btn.primary { width: 38px; height: 38px; }
     .target-box { width: 100%; justify-content: space-between; gap: 8px; }
     .target-box #target-select { flex: 1; min-width: 0; }
-    .target-box #vol-bar { width: 84px !important; }
+    .target-box #vol-bar { width: 72px !important; }
     .track { padding: 7px 8px; gap: 10px; }
     .track img { width: 42px; height: 42px; }
     .track .dur { display: none; }
@@ -562,7 +565,10 @@
         <button id="btn-lock-remote" class="btn sm lock-btn" title="Lock Screen Remote (iOS/Mobile)" aria-label="Lock Screen Remote">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
         </button>
-        <input id="vol-bar" type="range" min="0" max="100" value="80" style="width:76px;" title="Volume">
+        <span class="vol-wrap">
+          <input id="vol-bar" type="range" min="0" max="100" value="30" style="width:76px;" title="Volume (Car web cap: 50%)">
+          <span id="vol-pct" class="vol-pct">30%</span>
+        </span>
       </div>
     </div>
 
@@ -591,11 +597,12 @@ const $ = id => document.getElementById(id);
 const audio = $('audio-el');
 const remoteAudio = $('remote-audio-el');
 
-let state = { target: 'web', queue: [], index: -1, status: 'idle', position: 0, volume: 80, devices: [] };
+let state = { target: 'web', queue: [], index: -1, status: 'idle', position: 0, volume: 30, max_remote_volume: 50, devices: [] };
 let currentTrackLoaded = '';
 let likedTracks = [];
 let currentPlaylistTracks = [];
 let seeking = false;
+let volDragging = false;
 let ws = null;
 let lockRemoteEnabled = true;
 try { lockRemoteEnabled = localStorage.getItem('hqnode_lock_remote') !== '0'; } catch {}
@@ -930,8 +937,17 @@ function syncAudioWithState() {
   playBtn.innerHTML = isPlaying
     ? '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>'
     : '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
-  $('vol-bar').value = state.volume;
-  audio.volume = (state.volume || 80) / 100;
+  const curVol = (typeof state.volume === 'number' && !isNaN(state.volume)) ? state.volume : 30;
+  const remoteCap = state.target !== 'web' ? Math.min(50, state.max_remote_volume || 50) : 100;
+  if (!volDragging) {
+    $('vol-bar').value = curVol;
+    $('vol-pct').textContent = curVol + '%';
+    $('vol-pct').classList.toggle('manual-high', state.target !== 'web' && curVol > remoteCap);
+  }
+  $('vol-bar').title = state.target !== 'web'
+    ? `车机音量 ${curVol}%（网页安全上限 ${remoteCap}%，更高请车内手动调）`
+    : `音量 ${curVol}%`;
+  audio.volume = Math.max(0, Math.min(1, curVol / 100));
 
   // Local browser audio engine
   if (state.target !== 'web') {
@@ -1025,8 +1041,42 @@ $('target-select').onchange = e => {
     .then(st => { state = st; syncAudioWithState(); })
     .catch(err => showNotice(err.message, true));
 };
+$('vol-bar').oninput = e => {
+  volDragging = true;
+  let v = parseInt(e.target.value, 10);
+  if (isNaN(v)) v = 0;
+  if (state.target !== 'web') {
+    const cap = Math.min(50, state.max_remote_volume || 50);
+    const curVol = (typeof state.volume === 'number') ? state.volume : 0;
+    if (v > cap) {
+      v = curVol > cap ? curVol : cap;
+      e.target.value = v;
+    }
+    $('vol-pct').classList.toggle('manual-high', v > cap);
+  }
+  $('vol-pct').textContent = v + '%';
+};
 $('vol-bar').onchange = e => {
-  api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'volume', value: parseInt(e.target.value, 10) }) }).catch(() => {});
+  volDragging = false;
+  let v = parseInt(e.target.value, 10);
+  if (isNaN(v)) v = 0;
+  if (state.target !== 'web') {
+    const cap = Math.min(50, state.max_remote_volume || 50);
+    const curVol = (typeof state.volume === 'number') ? state.volume : 0;
+    if (v > cap) {
+      if (curVol > cap) {
+        e.target.value = curVol;
+        $('vol-pct').textContent = curVol + '%';
+        showNotice(`当前车机音量 ${curVol}% 已超网页安全上限 (${cap}%)，调大请用方向盘滚轮`, false);
+        return;
+      }
+      v = cap;
+      e.target.value = v;
+      $('vol-pct').textContent = v + '%';
+      showNotice(`网页音量上限 ${cap}%，超过请手动调节车机`, false);
+    }
+  }
+  api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'volume', value: v }) }).catch(() => {});
 };
 $('seek-bar').oninput = () => { seeking = true; $('cur-time').textContent = fmtTime($('seek-bar').value); };
 $('seek-bar').onchange = e => {

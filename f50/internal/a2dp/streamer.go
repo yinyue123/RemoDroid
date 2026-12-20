@@ -286,11 +286,11 @@ func (s *Streamer) Stop() {
 
 // PlayTestChime generates a 2-second 3-note chime via ffmpeg and streams it over A2DP.
 func (s *Streamer) PlayTestChime() error {
-	_, _, sampleRate, maxBitpool, volume, err := s.ep.transportInfo()
+	_, _, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
 	if err != nil {
 		return err
 	}
-	volGain := float64(volume) / 100.0 * 0.45
+	volGain := s.ep.streamVolumeGain(0.35)
 	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
@@ -309,11 +309,11 @@ func (s *Streamer) PlayTestChime() error {
 
 // PlayTone plays a short notification tone ("hotspot", "cellular", or "error") over A2DP.
 func (s *Streamer) PlayTone(kind string) error {
-	_, _, sampleRate, maxBitpool, volume, err := s.ep.transportInfo()
+	_, _, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
 	if err != nil {
 		return err
 	}
-	volGain := float64(volume) / 100.0 * 0.45
+	volGain := s.ep.streamVolumeGain(0.35)
 	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
 	var f1, f2 int
 	switch kind {
@@ -340,11 +340,11 @@ func (s *Streamer) PlayTone(kind string) error {
 
 // PlayInput streams any ffmpeg-supported input (file or HTTP audio stream URL) over A2DP.
 func (s *Streamer) PlayInput(input string) error {
-	_, _, sampleRate, maxBitpool, volume, err := s.ep.transportInfo()
+	_, _, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
 	if err != nil {
 		return err
 	}
-	volGain := float64(volume) / 100.0 * musicHeadroom
+	volGain := s.ep.streamVolumeGain(musicHeadroom)
 	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
@@ -365,7 +365,7 @@ func (s *Streamer) PlayInput(input string) error {
 // work regardless of whether OpenWrt ffmpeg has TLS compiled in) and pipes it into ffmpeg -> SBC -> A2DP.
 // Returns (completedNaturally, err).
 func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
-	_, _, sampleRate, maxBitpool, volume, err := s.ep.transportInfo()
+	_, _, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
 	if err != nil {
 		return false, err
 	}
@@ -408,7 +408,7 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 		return false, fmt.Errorf("stream HTTP %d", resp.StatusCode)
 	}
 
-	volGain := float64(volume) / 100.0 * musicHeadroom
+	volGain := s.ep.streamVolumeGain(musicHeadroom)
 	tier, lq := s.selectQualityTier(s.ep.deviceMACAddr())
 	_, bitrate, mtuCap := sbcProfileForTier(sampleRate, maxBitpool, tier)
 	args := []string{

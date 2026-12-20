@@ -109,3 +109,59 @@ func TestReadSBCFrameAndFalseSyncRecovery(t *testing.T) {
 		t.Fatalf("tail byte mismatch: got 0x%02x want 0xEF", f.data[len(f.data)-1])
 	}
 }
+
+func TestAVRCPVolumeCapAndConversion(t *testing.T) {
+	if MaxRemoteVolume != 50 {
+		t.Fatalf("MaxRemoteVolume = %d, want 50", MaxRemoteVolume)
+	}
+	// Remote writes must NEVER exceed 50% (63/127)
+	for _, req := range []int{50, 51, 60, 80, 100, 150} {
+		bt := percentToBTVol(req)
+		if bt > maxAVRCPVolume || bt > 63 {
+			t.Fatalf("percentToBTVol(%d) = %d, exceeds safety cap %d", req, bt, maxAVRCPVolume)
+		}
+		if pct := btVolToPercent(bt); pct > MaxRemoteVolume {
+			t.Fatalf("btVolToPercent(percentToBTVol(%d)) = %d, exceeds %d", req, pct, MaxRemoteVolume)
+		}
+	}
+	if bt := percentToBTVol(-10); bt != 0 {
+		t.Fatalf("percentToBTVol(-10) = %d, want 0", bt)
+	}
+	// Reading car's actual volume supports full 0..100% range (including manual >50% on steering wheel)
+	if got := btVolToPercent(0); got != 0 {
+		t.Fatalf("btVolToPercent(0) = %d, want 0", got)
+	}
+	if got := btVolToPercent(34); got != 27 {
+		t.Fatalf("btVolToPercent(34) = %d, want 27", got)
+	}
+	if got := btVolToPercent(89); got != 70 {
+		t.Fatalf("btVolToPercent(89) = %d, want 70", got)
+	}
+	if got := btVolToPercent(127); got != 100 {
+		t.Fatalf("btVolToPercent(127) = %d, want 100", got)
+	}
+}
+
+func TestStreamVolumeGainAndCarSync(t *testing.T) {
+	ep := &Endpoint{}
+	ep.streamer = NewStreamer(ep)
+
+	// Unsynced fallback must stay safe (<= 50% * musicHeadroom)
+	if g := ep.streamVolumeGain(musicHeadroom); g <= 0 || g > 0.5*musicHeadroom+1e-9 {
+		t.Fatalf("unsynced fallback gain = %v, want <= %v", g, 0.5*musicHeadroom)
+	}
+
+	// Simulate car reporting manual 70% over AVRCP
+	var notified int
+	ep.SetOnVolumeChanged(func(vol int) { notified = vol })
+	ep.applyCarAVRCPVolume(89, "test")
+	st := ep.Status()
+	if !st.VolumeKnown || !st.AVRCPVolume || st.Volume != 70 {
+		t.Fatalf("unexpected status after car AVRCP sync: %+v", st)
+	}
+	// When AVRCP hardware volume is active, ffmpeg uses clean fixed musicHeadroom (no double attenuation)
+	if g := ep.streamVolumeGain(musicHeadroom); g != musicHeadroom {
+		t.Fatalf("AVRCP active gain = %v, want %v", g, musicHeadroom)
+	}
+	_ = notified
+}

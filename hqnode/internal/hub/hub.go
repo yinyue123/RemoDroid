@@ -14,27 +14,35 @@ import (
 	"hqnode/internal/ytm"
 )
 
+// MaxRemoteDeviceVolume is the hard safety ceiling (0..100%) for Web UI volume control
+// on remote car/Bluetooth devices. Volumes above this must be adjusted manually on the car.
+const MaxRemoteDeviceVolume = 50
+
 type DeviceInfo struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Status      string `json:"status"` // idle, playing, paused, buffering
-	TrackID     string `json:"track_id,omitempty"`
-	Position    int    `json:"position"`
-	Volume      int    `json:"volume"`
-	BTConnected bool   `json:"bt_connected"`
-	A2DPReady   bool   `json:"a2dp_ready"`
-	NetMode     string `json:"net_mode,omitempty"`
-	LastSeen    int64  `json:"last_seen"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Status          string `json:"status"` // idle, playing, paused, buffering
+	TrackID         string `json:"track_id,omitempty"`
+	Position        int    `json:"position"`
+	Volume          int    `json:"volume"`
+	VolumeKnown     bool   `json:"volume_known"`
+	AVRCPVolume     bool   `json:"avrcp_volume"`
+	MaxRemoteVolume int    `json:"max_remote_volume"`
+	BTConnected     bool   `json:"bt_connected"`
+	A2DPReady       bool   `json:"a2dp_ready"`
+	NetMode         string `json:"net_mode,omitempty"`
+	LastSeen        int64  `json:"last_seen"`
 }
 
 type StateSnapshot struct {
-	Target   string       `json:"target"` // "web" or device ID (e.g. "f50")
-	Queue    []ytm.Track  `json:"queue"`
-	Index    int          `json:"index"`
-	Status   string       `json:"status"` // idle, playing, paused, buffering
-	Position int          `json:"position"`
-	Volume   int          `json:"volume"`
-	Devices  []DeviceInfo `json:"devices"`
+	Target          string       `json:"target"` // "web" or device ID (e.g. "f50")
+	Queue           []ytm.Track  `json:"queue"`
+	Index           int          `json:"index"`
+	Status          string       `json:"status"` // idle, playing, paused, buffering
+	Position        int          `json:"position"`
+	Volume          int          `json:"volume"`
+	MaxRemoteVolume int          `json:"max_remote_volume"`
+	Devices         []DeviceInfo `json:"devices"`
 }
 
 type deviceConn struct {
@@ -98,7 +106,7 @@ func NewHub(cacheMgr *cache.Manager, stateFile string) *Hub {
 		queue:           []ytm.Track{},
 		index:           -1,
 		status:          "idle",
-		volume:          80,
+		volume:          30,
 		devices:         map[string]*deviceConn{},
 		webClients:      map[*webClient]bool{},
 	}
@@ -173,14 +181,22 @@ func (h *Hub) snapshotLocked() StateSnapshot {
 		devs = append(devs, d.info)
 	}
 	sort.Slice(devs, func(i, j int) bool { return devs[i].ID < devs[j].ID })
+	maxVol := 100
+	if h.target != "web" {
+		maxVol = MaxRemoteDeviceVolume
+		if dc, ok := h.devices[h.target]; ok && dc.info.MaxRemoteVolume > 0 && dc.info.MaxRemoteVolume < maxVol {
+			maxVol = dc.info.MaxRemoteVolume
+		}
+	}
 	return StateSnapshot{
-		Target:   h.target,
-		Queue:    q,
-		Index:    h.index,
-		Status:   h.status,
-		Position: h.position,
-		Volume:   h.volume,
-		Devices:  devs,
+		Target:          h.target,
+		Queue:           q,
+		Index:           h.index,
+		Status:          h.status,
+		Position:        h.position,
+		Volume:          h.volume,
+		MaxRemoteVolume: maxVol,
+		Devices:         devs,
 	}
 }
 
@@ -224,11 +240,13 @@ func (h *Hub) RegisterDevice(id, name string, ws *websocket.Conn) {
 	}
 	dc := &deviceConn{
 		info: DeviceInfo{
-			ID:       id,
-			Name:     name,
-			Status:   "idle",
-			Volume:   80,
-			LastSeen: time.Now().Unix(),
+			ID:              id,
+			Name:            name,
+			Status:          "idle",
+			Volume:          0,
+			VolumeKnown:     false,
+			MaxRemoteVolume: MaxRemoteDeviceVolume,
+			LastSeen:        time.Now().Unix(),
 		},
 		ws: ws,
 	}
@@ -272,17 +290,20 @@ func (h *Hub) RegisterDevice(id, name string, ws *websocket.Conn) {
 
 func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 	var msg struct {
-		Type        string `json:"type"`
-		Status      string `json:"status"`
-		TrackID     string `json:"track_id"`
-		Position    int    `json:"position"`
-		Volume      int    `json:"volume"`
-		BTConnected bool   `json:"bt_connected"`
-		A2DPReady   bool   `json:"a2dp_ready"`
-		NetMode     string `json:"net_mode"`
-		Action      string `json:"action"`
-		Message     string `json:"message"`
-		Skip        bool   `json:"skip"`
+		Type            string `json:"type"`
+		Status          string `json:"status"`
+		TrackID         string `json:"track_id"`
+		Position        int    `json:"position"`
+		Volume          int    `json:"volume"`
+		VolumeKnown     bool   `json:"volume_known"`
+		AVRCPVolume     bool   `json:"avrcp_volume"`
+		MaxRemoteVolume int    `json:"max_remote_volume"`
+		BTConnected     bool   `json:"bt_connected"`
+		A2DPReady       bool   `json:"a2dp_ready"`
+		NetMode         string `json:"net_mode"`
+		Action          string `json:"action"`
+		Message         string `json:"message"`
+		Skip            bool   `json:"skip"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
@@ -308,8 +329,21 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		}
 		dc.info.TrackID = msg.TrackID
 		dc.info.Position = msg.Position
-		if msg.Volume > 0 {
-			dc.info.Volume = msg.Volume
+		if msg.MaxRemoteVolume > 0 && msg.MaxRemoteVolume <= MaxRemoteDeviceVolume {
+			dc.info.MaxRemoteVolume = msg.MaxRemoteVolume
+		}
+		volSynced := msg.VolumeKnown || msg.Volume > 0
+		if volSynced {
+			v := msg.Volume
+			if v < 0 {
+				v = 0
+			}
+			if v > 100 {
+				v = 100
+			}
+			dc.info.Volume = v
+			dc.info.VolumeKnown = true
+			dc.info.AVRCPVolume = msg.AVRCPVolume
 		}
 		dc.info.BTConnected = msg.BTConnected
 		dc.info.A2DPReady = msg.A2DPReady
@@ -331,8 +365,8 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 					h.saveStateLocked()
 				}
 			}
-			if msg.Volume > 0 {
-				h.volume = msg.Volume
+			if volSynced {
+				h.volume = dc.info.Volume
 			}
 		}
 		h.broadcastLocked()
@@ -414,6 +448,11 @@ func (h *Hub) SetTarget(target string) bool {
 	}
 	h.target = target
 	h.preferredTarget = target
+	if target != "web" {
+		if dev, ok := h.devices[target]; ok && dev.info.VolumeKnown {
+			h.volume = dev.info.Volume
+		}
+	}
 	h.saveStateLocked()
 	shouldDispatch := target != "web" && h.index >= 0 && h.index < len(h.queue) && h.status == "playing"
 	idx := h.index
@@ -593,10 +632,27 @@ func (h *Hub) Command(action string, value int) {
 		if value > 100 {
 			value = 100
 		}
-		h.volume = value
-		h.saveStateLocked()
 		if dc != nil {
+			maxVol := MaxRemoteDeviceVolume
+			if dc.info.MaxRemoteVolume > 0 && dc.info.MaxRemoteVolume < maxVol {
+				maxVol = dc.info.MaxRemoteVolume
+			}
+			if value > maxVol {
+				// If the car was manually turned above the web safety ceiling, do not override it.
+				if dc.info.VolumeKnown && dc.info.Volume > maxVol {
+					h.volume = dc.info.Volume
+					break
+				}
+				value = maxVol
+			}
+			h.volume = value
+			dc.info.Volume = value
+			dc.info.VolumeKnown = true
+			h.saveStateLocked()
 			go dc.sendJSON(map[string]any{"type": "set_volume", "volume": value})
+		} else {
+			h.volume = value
+			h.saveStateLocked()
 		}
 	}
 

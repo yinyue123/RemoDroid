@@ -100,7 +100,7 @@ type AVRCPPlayer struct {
 func NewAVRCPPlayer(onControl func(action string)) *AVRCPPlayer {
 	p := &AVRCPPlayer{
 		status:    "Stopped",
-		volume:    0.8,
+		volume:    0.3,
 		onControl: onControl,
 	}
 	go p.registerLoop()
