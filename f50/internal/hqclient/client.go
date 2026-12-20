@@ -552,7 +552,12 @@ func (c *Client) handleCommand(raw []byte) {
 		c.pushState()
 
 	case "set_quality":
-		c.ep.SetQualityMode(cmd.Quality)
+		prevMode := c.ep.QualityMode()
+		newMode := c.ep.SetQualityMode(cmd.Quality)
+		if newMode == prevMode {
+			c.pushState()
+			return
+		}
 		c.mu.Lock()
 		wasPlaying := c.playStatus == "playing"
 		tid := c.trackID

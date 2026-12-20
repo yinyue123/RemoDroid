@@ -221,11 +221,11 @@ func TestSelectAACConfigurationAndLOASFrame(t *testing.T) {
 	if got := aacProfileForTier(48000, 256000, 668, 0); got != 160000 {
 		t.Fatalf("aac 48k tier 0 = %d, want 160000", got)
 	}
-	if got := aacProfileForTier(48000, 256000, 668, 1); got != 144000 {
-		t.Fatalf("aac 48k tier 1 = %d, want 144000", got)
+	if got := aacProfileForTier(48000, 256000, 668, 1); got != 128000 {
+		t.Fatalf("aac 48k tier 1 = %d, want 128000", got)
 	}
-	if got := aacProfileForTier(48000, 256000, 668, 2); got != 128000 {
-		t.Fatalf("aac 48k tier 2 = %d, want 128000", got)
+	if got := aacProfileForTier(48000, 256000, 668, 2); got != 96000 {
+		t.Fatalf("aac 48k tier 2 = %d, want 96000", got)
 	}
 	if got := aacProfileForTier(44100, 256000, 668, 0); got != 144000 {
 		t.Fatalf("aac 44.1k tier 0 = %d, want 144000", got)

@@ -29,7 +29,8 @@ const (
 	maxSBCFramesPkt      = 15
 	maxL2CAPMTU          = 672                    // fits in a single BT 2-DH5 packet for 2.4GHz Wi-Fi coexistence
 	musicHeadroom        = 0.82                   // ~ -1.7 dB headroom to prevent float->s16 & SBC subband clipping
-	stallReanchor        = 60 * time.Millisecond  // re-anchor clock after network/CPU stalls instead of burst-flooding
+	jitterHeadstart      = 150 * time.Millisecond // pre-fill sink jitter buffer smoothly (at minPacketGap) to absorb RF retransmits
+	stallReanchor        = 250 * time.Millisecond // allow smooth catch-up refill after brief BT stalls; re-anchor only on long stalls
 	minPacketGap         = 4 * time.Millisecond   // never slam consecutive L2CAP packets back-to-back
 )
 
@@ -224,9 +225,9 @@ func aacProfileForTier(sampleRate, maxBitrate, writeMTU, tier int) int {
 	case 0:
 		target = 160000 // High: zero-fragmentation transparent libfdk_aac on 668B MTU
 	case 1:
-		target = 144000 // Balanced: crisp & resilient under moderate RF
+		target = 128000 // Balanced: ~342B avg fits in compact 3-slot 2-DH3 baseband packets
 	default:
-		target = 128000 // Stable: compact frames for heavy 2.4 GHz interference
+		target = 96000 // Stable: ~256B avg ultra-resilient under weak RSSI / heavy interference
 	}
 	// Enforce single-packet ceiling accounting for ~1.5x libfdk_aac bit-reservoir peaks.
 	maxUnfrag := int(float64(writeMTU-rtpHeaderSize) * 8.0 * float64(sampleRate) / 1024.0 / 1.50)
@@ -921,11 +922,11 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 			return err
 		}
 
-		// Sample-accurate monotonic pacing anchored at first real audio packet,
-		// with stall re-anchoring and minimum inter-packet spacing to prevent L2CAP bursts.
+		// Sample-accurate monotonic pacing with a 150ms sink jitter-buffer headstart
+		// (paced gently via minPacketGap) so brief BT RF retransmissions don't cause underruns.
 		now := time.Now()
 		if !pacingStarted {
-			startTime = now
+			startTime = now.Add(-jitterHeadstart)
 			winStart = now
 			pacingStarted = true
 		} else {
@@ -1366,10 +1367,11 @@ func (s *Streamer) streamAACLoop(
 				s.ep.QualityMode(), tier, initLQ, bitrate, sampleRate, writeMTU, len(elem))
 		}
 
-		// Pace per AAC-LC frame (1024 samples = 21.33 ms @ 48 kHz).
+		// Pace per AAC-LC frame (1024 samples = 21.33 ms @ 48 kHz), with a 150ms
+		// jitter-buffer headstart so brief BT RF retransmissions are absorbed silently.
 		now := time.Now()
 		if !pacingStarted {
-			startTime = now
+			startTime = now.Add(-jitterHeadstart)
 			winStart = now
 			pacingStarted = true
 		} else {
