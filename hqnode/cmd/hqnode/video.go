@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	videoFormatSelector = "bestvideo[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][height<=720]/18"
+	videoFormatSelector = "bestvideo[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][height<=720]/bestvideo[height<=720]/best[height<=720]/18"
 	videoCacheMaxTTL    = 2 * time.Hour
 )
 
@@ -138,16 +138,34 @@ func (p *videoStreamProxy) getOrResolve(ctx context.Context, videoID string) (*v
 }
 
 func (p *videoStreamProxy) resolveViaYTDLP(ctx context.Context, videoID, ifaceKey string) (*videoStreamEntry, error) {
+	// Try without cookies first (avoids YouTube web-cookie PO-token format restrictions);
+	// fall back to cookies if needed (e.g. age-restricted or private videos).
+	ent, err := p.resolveViaYTDLPAttempt(ctx, videoID, ifaceKey, false)
+	if err == nil {
+		return ent, nil
+	}
+	if p.cookiesPath != "" {
+		if info, statErr := os.Stat(p.cookiesPath); statErr == nil && info.Size() > 0 {
+			log.Printf("video: anonymous resolve %s failed (%v); retrying with cookies", videoID, err)
+			if ent2, err2 := p.resolveViaYTDLPAttempt(ctx, videoID, ifaceKey, true); err2 == nil {
+				return ent2, nil
+			}
+		}
+	}
+	return nil, err
+}
+
+func (p *videoStreamProxy) resolveViaYTDLPAttempt(ctx context.Context, videoID, ifaceKey string, useCookies bool) (*videoStreamEntry, error) {
 	args := []string{
+		"--js-runtimes", "node",
+		"--remote-components", "ejs:github",
 		"-j",
 		"--no-playlist",
 		"--no-warnings",
 		"-f", videoFormatSelector,
 	}
-	if p.cookiesPath != "" {
-		if info, err := os.Stat(p.cookiesPath); err == nil && info.Size() > 0 {
-			args = append(args, "--cookies", p.cookiesPath)
-		}
+	if useCookies && p.cookiesPath != "" {
+		args = append([]string{"--cookies", p.cookiesPath}, args...)
 	}
 	args = append(args, "https://www.youtube.com/watch?v="+videoID)
 
