@@ -501,11 +501,18 @@
     left: 50%; right: auto; transform: translateX(-50%);
     width: min(calc(100vw - 24px), 820px);
   }
+  .video-panel.dragged {
+    right: auto !important; bottom: auto !important; transform: none !important;
+    transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  }
   .video-head {
     display: flex; align-items: center; gap: 6px; padding: 6px 9px; flex-shrink: 0;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     background: rgba(255, 255, 255, 0.03);
+    cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
   }
+  .video-panel.dragging .video-head { cursor: grabbing; }
+  .video-panel.dragging { transition: none !important; }
   .video-title {
     flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: #e2e8f0;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -582,6 +589,9 @@
     .video-panel.square-art {
       left: auto; right: 10px;
       width: min(176px, 46vw);
+    }
+    .video-panel.dragged:not(.square-art) {
+      width: min(calc(100vw - 16px), 420px);
     }
     .video-stage video {
       max-height: calc(100vh - 216px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
@@ -928,7 +938,7 @@
 </div>
 
 <div id="video-panel" class="video-panel" aria-hidden="true">
-  <div class="video-head">
+  <div id="video-head" class="video-head">
     <span id="video-badge" class="video-badge">Syncing</span>
     <span id="video-title" class="video-title">Video</span>
     <button id="video-expand" class="video-head-btn" type="button" title="Toggle Theater Size" aria-label="Toggle Theater Size">
@@ -2957,6 +2967,31 @@ function setVideoOverlay(text) {
   }
 }
 
+function clampVideoPanelPosition() {
+  if (!videoPanel || !videoPanel.classList.contains('dragged')) return;
+  const rect = videoPanel.getBoundingClientRect();
+  const margin = 8;
+  const vw = window.innerWidth || 390;
+  const vh = window.innerHeight || 844;
+  const curLeft = parseFloat(videoPanel.style.left);
+  const curTop = parseFloat(videoPanel.style.top);
+  const baseLeft = isNaN(curLeft) ? rect.left : curLeft;
+  const baseTop = isNaN(curTop) ? rect.top : curTop;
+  const maxLeft = Math.max(margin, vw - rect.width - margin);
+  const maxTop = Math.max(margin, vh - rect.height - margin);
+  const clampedLeft = Math.max(margin, Math.min(maxLeft, baseLeft));
+  const clampedTop = Math.max(margin, Math.min(maxTop, baseTop));
+  videoPanel.style.left = Math.round(clampedLeft) + 'px';
+  videoPanel.style.top = Math.round(clampedTop) + 'px';
+}
+
+function resetVideoPanelDrag() {
+  if (!videoPanel) return;
+  videoPanel.classList.remove('dragged', 'dragging');
+  videoPanel.style.left = '';
+  videoPanel.style.top = '';
+}
+
 function updateVideoAspectLayout() {
   if (!videoPanel) return;
   const vw = (videoEl && videoEl.videoWidth) ? videoEl.videoWidth : 0;
@@ -2965,6 +3000,7 @@ function updateVideoAspectLayout() {
   // expand cleanly to 16:9 theater view for genuine widescreen MVs (ratio > 1.2).
   const isSquareArt = !(vw > 0 && vh > 0 && (vw / vh) > 1.2);
   videoPanel.classList.toggle('square-art', isSquareArt);
+  requestAnimationFrame(clampVideoPanelPosition);
 }
 
 function stopVideoStream() {
@@ -3074,8 +3110,65 @@ if ($('video-close')) {
 if ($('video-expand')) {
   $('video-expand').onclick = () => {
     videoExpanded = !videoExpanded;
-    if (videoPanel) videoPanel.classList.toggle('expanded', videoExpanded);
+    if (videoPanel) {
+      resetVideoPanelDrag();
+      videoPanel.classList.toggle('expanded', videoExpanded);
+    }
   };
+}
+
+// Drag-to-move video panel by its header bar (mouse & touch via Pointer Events)
+const videoHead = $('video-head');
+if (videoHead && videoPanel) {
+  let dragActive = false;
+  let dragPointerId = null;
+  let dragStartX = 0, dragStartY = 0, dragOrigLeft = 0, dragOrigTop = 0;
+
+  const endDrag = () => {
+    if (!dragActive) return;
+    dragActive = false;
+    dragPointerId = null;
+    videoPanel.classList.remove('dragging');
+    clampVideoPanelPosition();
+  };
+
+  videoHead.addEventListener('pointerdown', e => {
+    if (e.target && e.target.closest && e.target.closest('.video-head-btn')) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    const rect = videoPanel.getBoundingClientRect();
+    dragActive = true;
+    dragPointerId = e.pointerId;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    dragOrigLeft = rect.left;
+    dragOrigTop = rect.top;
+    videoPanel.classList.add('dragged', 'dragging');
+    videoPanel.style.left = Math.round(rect.left) + 'px';
+    videoPanel.style.top = Math.round(rect.top) + 'px';
+    if (videoHead.setPointerCapture && e.pointerId !== undefined) {
+      try { videoHead.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+    if (e.preventDefault) e.preventDefault();
+  });
+
+  window.addEventListener('pointermove', e => {
+    if (!dragActive) return;
+    if (dragPointerId !== null && e.pointerId !== undefined && e.pointerId !== dragPointerId) return;
+    const rect = videoPanel.getBoundingClientRect();
+    const margin = 8;
+    const vw = window.innerWidth || 390;
+    const vh = window.innerHeight || 844;
+    const maxLeft = Math.max(margin, vw - rect.width - margin);
+    const maxTop = Math.max(margin, vh - rect.height - margin);
+    const nextLeft = Math.max(margin, Math.min(maxLeft, dragOrigLeft + (e.clientX - dragStartX)));
+    const nextTop = Math.max(margin, Math.min(maxTop, dragOrigTop + (e.clientY - dragStartY)));
+    videoPanel.style.left = Math.round(nextLeft) + 'px';
+    videoPanel.style.top = Math.round(nextTop) + 'px';
+  });
+
+  window.addEventListener('pointerup', endDrag);
+  window.addEventListener('pointercancel', endDrag);
+  window.addEventListener('resize', clampVideoPanelPosition);
 }
 if ($('video-fullscreen')) {
   $('video-fullscreen').onclick = () => {
