@@ -34,4 +34,4 @@ until [ -S "$T/touch.sock" ] && DISPLAY=:$N "$T/touch_test" --probe >/dev/null 2
 	i=$((i + 1)); sleep 0.1
 done
 [ -S "$T/touch.sock" ] || { echo "Xorg didn't start:"; grep -E '\(EE\)' "$T/xorg.log"; exit 1; }
-DISPLAY=:$N "$T/touch_test" "$T/touch.sock"
+DISPLAY=:$N XORG_PID=$XPID "$T/touch_test" "$T/touch.sock"

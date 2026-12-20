@@ -7,11 +7,16 @@
  *   touch = inputtest:/run/rd-touch.sock
  *   touch_points = 5            the device's TouchCount: navigator.maxTouchPoints
  *
- * The socket is connected on the first finger down and again after Xorg restarts. The driver accepts a
- * connection only as the device is switched on, and never again after that one closes: a client that
- * comes later (the agent restarted, Xorg's device already on) waits unaccepted. So when the driver doesn't
- * answer, the agent switches the device off and on through XInput, and the driver takes the connection
- * that is waiting. libXi is loaded for that alone (dlopen), so the agent doesn't depend on it otherwise.
+ * The socket is connected when the backend opens (and again after Xorg restarts). Xorg 21.1's inputtest
+ * driver has two quirks: it accepts a connection only as the device is switched on (never again after
+ * that one closes), and its read callback treats read() == 0 (EOF) as a no-op without removing the
+ * client fd from epoll, which pins Xorg at 100% CPU until the device is switched off. So:
+ *   - on clean close, the agent switches the device off and on BEFORE closing the socket, so Xorg tears
+ *     down its client fd cleanly and re-arms the listening socket without ever seeing EOF;
+ *   - on open / reconnect, if the driver doesn't answer (e.g. a previous agent crashed and left Xorg
+ *     spinning on the dead fd), the agent switches the device off and on through XInput, stopping the
+ *     spin and making the driver accept the new connection.
+ * libXi is loaded for that alone (dlopen), so the agent doesn't depend on it otherwise.
  * It switches every direct-touch device: this is for an X server of the remote browser's own, whose
  * only one is the inputtest device (rd-xorg-*.conf).
  *
@@ -120,6 +125,15 @@ static void forget(void)
     memset(T.on, 0, sizeof T.on); /* a new X server has no touches in progress */
 }
 
+/* Tell inputtest to tear down our client fd before we close our end, avoiding Xorg's EOF spin bug. */
+static void release(void)
+{
+    if (T.fd < 0)
+        return;
+    rearm();
+    forget();
+}
+
 static int put(const void *m, size_t n)
 {
     const uint8_t *p = m;
@@ -208,7 +222,7 @@ static int send_touch(int i, uint32_t type, double rx, double ry)
 int dsk_touch_open(const char *spec, int points, char *err, size_t cap)
 {
     dsk_touch_reset();
-    forget();
+    release();
     T.points = 0;
     if (!spec || !*spec)
         return 0;
@@ -223,6 +237,9 @@ int dsk_touch_open(const char *spec, int points, char *err, size_t cap)
     snprintf(T.path, sizeof T.path, "%s", spec + 10);
     T.retry_at = 0;
     T.points = points < 1 ? 1 : points > MAX_FINGERS ? MAX_FINGERS : points;
+    /* Connect eagerly so a restart after an unclean exit immediately rearms a spinning Xorg. */
+    connect_x();
+    T.retry_at = 0;
     return 0;
 }
 
@@ -234,6 +251,11 @@ void dsk_touch(const dsk_screen_t *s, int id, int action, double nx, double ny)
         return;
     if (action != 0 && !T.on[id])
         return; /* a finger we never put down (or lost with the X server) */
+    if (T.fd >= 0) {
+        struct pollfd p = { T.fd, 0, 0 };
+        if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR)))
+            forget();
+    }
     if (T.fd < 0 && connect_x() < 0)
         return;
     if (s->w != T.sw || s->h != T.sh) {

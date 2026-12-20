@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <X11/Xlib.h>
@@ -42,6 +44,55 @@ Display *x11_open(void) { return XOpenDisplay(NULL); }
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } else printf("ok: " __VA_ARGS__), printf("\n"); } while (0)
+
+/* Sum utime + stime (clock ticks, typically 10 ms) of pid from /proc/<pid>/stat, or -1. */
+static long proc_cpu_ticks(int pid)
+{
+    char p[64], buf[1024];
+    snprintf(p, sizeof p, "/proc/%d/stat", pid);
+    FILE *f = fopen(p, "r");
+    if (!f)
+        return -1;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *rp = strrchr(buf, ')');
+    if (!rp)
+        return -1;
+    unsigned long ut = 0, st = 0;
+    if (sscanf(rp + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &ut, &st) != 2)
+        return -1;
+    return (long)(ut + st);
+}
+
+/* Measure Xorg CPU ticks over 300 ms: idle is ~0 ticks, inputtest's EOF spin is ~30 ticks. */
+static long xorg_spin_ticks(int xpid)
+{
+    long a = proc_cpu_ticks(xpid);
+    usleep(300000);
+    long b = proc_cpu_ticks(xpid);
+    return (a >= 0 && b >= 0) ? b - a : -1;
+}
+
+/* Simulate a client that connects to inputtest and dies abruptly without rearming the device. */
+static int abrupt_client(const char *sock_path)
+{
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", sock_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a) < 0) {
+        if (fd >= 0)
+            close(fd);
+        return -1;
+    }
+    it_client_version_t v = { { sizeof v, IT_EVENT_CLIENT_VERSION }, IT_VERSION_MAJOR, IT_VERSION_MINOR };
+    it_server_version_t r;
+    int ok = send(fd, &v, sizeof v, 0) == (ssize_t)sizeof v &&
+             recv(fd, &r, sizeof r, MSG_WAITALL) == (ssize_t)sizeof r &&
+             r.header.type == IT_RESPONSE_SERVER_VERSION;
+    close(fd); /* abrupt close: triggers Xorg 21.1 inputtest's read()==0 epoll spin */
+    return ok ? 0 : -1;
+}
 
 int main(int argc, char **argv)
 {
@@ -139,10 +190,23 @@ int main(int argc, char **argv)
     CHECK(abs((int)last0_x - (int)(0.20 * (W - 1))) <= 2, "and moved to x %.0f (want %d)", last0_x,
           (int)(0.20 * (W - 1)));
 
-    /* a second connection, as after the agent restarts: the driver accepts none once the first has closed,
-     * until the device is switched off and on, which the backend does when it isn't answered */
-    CHECK(dsk_touch_open(spec, 5, err, sizeof err) == 0, "open again %s", err); /* closes the first */
-    usleep(200000);
+    /* clean close: Xorg must not enter inputtest's 100% CPU EOF spin */
+    int xpid = getenv("XORG_PID") ? atoi(getenv("XORG_PID")) : 0;
+    CHECK(dsk_touch_open("", 0, err, sizeof err) == 0, "clean close %s", err);
+    if (xpid > 0) {
+        long dt = xorg_spin_ticks(xpid);
+        CHECK(dt >= 0 && dt < 10, "Xorg stays idle after clean close (%ld ticks / 300ms)", dt);
+    }
+
+    /* abrupt disconnect (as after SIGKILL) + reconnect on open: dsk_touch_open() alone must stop any
+     * Xorg spin and restore touch delivery even before the next finger arrives */
+    CHECK(abrupt_client(argv[1]) == 0, "abrupt client handshake and close");
+    usleep(100000);
+    CHECK(dsk_touch_open(spec, 5, err, sizeof err) == 0, "open again after abrupt close %s", err);
+    if (xpid > 0) {
+        long dt = xorg_spin_ticks(xpid);
+        CHECK(dt >= 0 && dt < 10, "Xorg stops spinning after reopen (%ld ticks / 300ms)", dt);
+    }
     dsk_touch(&s, 0, 0, 0.70, 0.30);
     dsk_touch(&s, 0, 1, 0.70, 0.30);
     int again = 0;
@@ -164,6 +228,7 @@ int main(int argc, char **argv)
     }
     CHECK(again && abs((int)ax - (int)(0.70 * (W - 1))) <= 2 && abs((int)ay - (int)(0.30 * (H - 1))) <= 2,
           "a second connection's finger arrives too (%.0f,%.0f)", ax, ay);
+    CHECK(dsk_touch_open("", 0, err, sizeof err) == 0, "final close %s", err);
     printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

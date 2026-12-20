@@ -32,6 +32,7 @@ static struct {
     cJSON *held_start;  /* session.start waiting for the local user's answer */
     ev_timer confirm_timer;
     char wsc_problem[200];
+    char touch[256];    /* [input] touch currently open on the agent thread */
     /* log ring */
     char *log[1000];
     unsigned log_seq; /* lines logged so far */
@@ -46,6 +47,21 @@ static struct {
 const char *desk_conf(const char *sec, const char *key, const char *def) { return rd_conf_get(D.conf, sec, key, def); }
 long desk_conf_int(const char *sec, const char *key, long def) { return rd_conf_int(D.conf, sec, key, def); }
 int desk_conf_bool(const char *sec, const char *key, int def) { return rd_conf_bool(D.conf, sec, key, def); }
+
+/* a touch screen of its own, e.g. a container's Xorg with the inputtest driver (browser/);
+ * called on the agent thread after dsk_init() so XInitThreads() has already run */
+static void apply_touch(void)
+{
+    const char *t = desk_conf("input", "touch", "");
+    if (!strcmp(t, G.touch))
+        return;
+    char err[200] = "";
+    snprintf(G.touch, sizeof G.touch, "%s", t);
+    if (*t && dsk_touch_open(t, (int)desk_conf_int("input", "touch_points", 5), err, sizeof err) < 0)
+        LOGW("touch: %s: %s", t, err);
+    else if (!*t)
+        dsk_touch_open("", 0, err, sizeof err);
+}
 
 static void load_conf(void)
 {
@@ -69,17 +85,8 @@ static void load_conf(void)
     D.lock_on_disc = desk_conf_bool("desktop", "lock_on_disconnect", 0);
     D.audio = desk_conf_bool("desktop", "audio", 1);
     snprintf(D.iface, sizeof D.iface, "%s", desk_conf("desktop", "interface", ""));
-    /* a touch screen of its own, e.g. a container's Xorg with the inputtest driver (browser/) */
-    static char touch[256];
-    const char *t = desk_conf("input", "touch", "");
-    if (strcmp(t, touch)) {
-        char err[200] = "";
-        snprintf(touch, sizeof touch, "%s", t);
-        if (*t && dsk_touch_open(t, (int)desk_conf_int("input", "touch_points", 5), err, sizeof err) < 0)
-            LOGW("touch: %s: %s", t, err);
-        else if (!*t)
-            dsk_touch_open("", 0, err, sizeof err);
-    }
+    if (D.loop)
+        apply_touch();
 }
 
 void desk_refresh_screens(void)
@@ -602,6 +609,7 @@ static void on_loop(void *ud, struct ev_loop *loop)
     char problem[200] = "";
     if (dsk_init(problem, sizeof problem) < 0)
         LOGW("desktop: %s", problem);
+    apply_touch();
     dsk_os_name(D.os, sizeof D.os);
     desk_refresh_screens();
     LOGI("remodroid-desktop %s on %s (%s), %d screen(s)", RD_VERSION, D.os, rd_machine(), D.nscreens);
@@ -668,6 +676,11 @@ static void do_stop(void *arg)
     if (G.sid[0])
         rtc_end_session(rd_rtc_stack(), "shutdown");
     session_ended("shutdown");
+    if (G.touch[0]) {
+        char err[1] = "";
+        dsk_touch_open("", 0, err, sizeof err);
+        G.touch[0] = 0;
+    }
     wsc_stop();
     ev_timer_stop(D.loop, &G.tick);
 }
@@ -678,6 +691,7 @@ void rd_agent_stop(void)
         return;
     rd_rtc_call(do_stop, NULL);
     rd_rtc_stop();
+    D.loop = NULL;
     G.started = 0;
     G.st.state = RD_STOPPED;
 }
