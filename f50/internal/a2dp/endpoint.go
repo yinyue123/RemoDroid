@@ -623,6 +623,11 @@ func (ep *Endpoint) ElapsedSec() int {
 	return ep.streamer.ElapsedSec()
 }
 
+// LoadState returns the current HTTP stream's download/buffering progress and speed.
+func (ep *Endpoint) LoadState() StreamLoad {
+	return ep.streamer.LoadState()
+}
+
 // PlaybackSeq returns a monotonic counter incremented whenever a new track emits its first A2DP packet.
 func (ep *Endpoint) PlaybackSeq() uint64 {
 	return ep.streamer.PlaybackSeq()

@@ -165,3 +165,30 @@ func TestStreamVolumeGainAndCarSync(t *testing.T) {
 	}
 	_ = notified
 }
+
+func TestStreamerLoadStateAndBufferedReader(t *testing.T) {
+	ep := &Endpoint{}
+	s := NewStreamer(ep)
+	s.resetLoad(true)
+	s.setLoadTotal(1000)
+
+	// Before first packet -> buffering
+	st := s.LoadState()
+	if !st.Active || !st.Buffering || st.Percent != 0 {
+		t.Fatalf("unexpected initial load state: %+v", st)
+	}
+
+	// Read 500 bytes -> 50% loaded
+	s.recordLoadRead(500)
+	st = s.LoadState()
+	if st.Percent != 50 || st.Loaded != 500 || st.Total != 1000 {
+		t.Fatalf("unexpected mid-load state: %+v", st)
+	}
+
+	// Mark EOF -> 100% loaded, 0 speed
+	s.markLoadEOF()
+	st = s.LoadState()
+	if st.Percent != 100 || st.SpeedBPS != 0 {
+		t.Fatalf("unexpected EOF load state: %+v", st)
+	}
+}

@@ -3,6 +3,7 @@ package hub
 import (
 	"encoding/json"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,15 @@ import (
 // on remote car/Bluetooth devices. Volumes above this must be adjusted manually on the car.
 const MaxRemoteDeviceVolume = 60
 
+type LoadInfo struct {
+	TrackID   string `json:"track_id,omitempty"`
+	Stage     string `json:"stage,omitempty"` // "downloading", "streaming", "cached"
+	Percent   int    `json:"percent"`         // 0..100, or -1 if unknown
+	SpeedBPS  int64  `json:"speed_bps"`       // bytes/sec
+	Buffering bool   `json:"buffering"`
+	Stalled   bool   `json:"stalled"`
+}
+
 type DeviceInfo struct {
 	ID              string `json:"id"`
 	Name            string `json:"name"`
@@ -31,6 +41,10 @@ type DeviceInfo struct {
 	BTConnected     bool   `json:"bt_connected"`
 	A2DPReady       bool   `json:"a2dp_ready"`
 	NetMode         string `json:"net_mode,omitempty"`
+	LoadPct         int    `json:"load_pct"`
+	LoadBPS         int64  `json:"load_bps"`
+	Buffering       bool   `json:"buffering"`
+	Stalled         bool   `json:"stalled"`
 	LastSeen        int64  `json:"last_seen"`
 }
 
@@ -42,6 +56,7 @@ type StateSnapshot struct {
 	Position        int          `json:"position"`
 	Volume          int          `json:"volume"`
 	MaxRemoteVolume int          `json:"max_remote_volume"`
+	Load            *LoadInfo    `json:"load,omitempty"`
 	Devices         []DeviceInfo `json:"devices"`
 }
 
@@ -95,6 +110,7 @@ type Hub struct {
 
 	devices    map[string]*deviceConn
 	webClients map[*webClient]bool
+	serverLoad map[string]cache.DownloadProgress
 }
 
 func NewHub(cacheMgr *cache.Manager, stateFile string) *Hub {
@@ -109,9 +125,27 @@ func NewHub(cacheMgr *cache.Manager, stateFile string) *Hub {
 		volume:          30,
 		devices:         map[string]*deviceConn{},
 		webClients:      map[*webClient]bool{},
+		serverLoad:      map[string]cache.DownloadProgress{},
 	}
 	h.loadState()
+	if cacheMgr != nil {
+		cacheMgr.SetOnProgress(h.onCacheProgress)
+	}
 	return h
+}
+
+func (h *Hub) onCacheProgress(p cache.DownloadProgress) {
+	h.mu.Lock()
+	if p.Stage == "" {
+		delete(h.serverLoad, p.VideoID)
+	} else {
+		h.serverLoad[p.VideoID] = p
+	}
+	curMatch := h.index >= 0 && h.index < len(h.queue) && h.queue[h.index].ID == p.VideoID
+	if curMatch {
+		h.broadcastLocked()
+	}
+	h.mu.Unlock()
 }
 
 func (h *Hub) loadState() {
@@ -188,6 +222,54 @@ func (h *Hub) snapshotLocked() StateSnapshot {
 			maxVol = dc.info.MaxRemoteVolume
 		}
 	}
+	var load *LoadInfo
+	if h.index >= 0 && h.index < len(h.queue) {
+		curID := h.queue[h.index].ID
+		if p, ok := h.serverLoad[curID]; ok && p.Stage == "downloading" {
+			pct := int(math.Round(p.Percent))
+			if pct < 0 {
+				pct = 0
+			}
+			if pct > 100 {
+				pct = 100
+			}
+			load = &LoadInfo{
+				TrackID:   curID,
+				Stage:     "downloading",
+				Percent:   pct,
+				SpeedBPS:  p.SpeedBPS,
+				Buffering: true,
+				Stalled:   p.SpeedBPS < 64*1024 && pct < 100,
+			}
+		} else if h.target != "web" {
+			if dc, ok := h.devices[h.target]; ok && dc.info.TrackID == curID {
+				stage := "streaming"
+				if dc.info.LoadPct >= 100 && !dc.info.Buffering {
+					stage = "cached"
+				}
+				load = &LoadInfo{
+					TrackID:   curID,
+					Stage:     stage,
+					Percent:   dc.info.LoadPct,
+					SpeedBPS:  dc.info.LoadBPS,
+					Buffering: dc.info.Buffering,
+					Stalled:   dc.info.Stalled,
+				}
+			}
+		}
+		if load == nil && h.cacheMgr != nil {
+			if p, ok := h.cacheMgr.GetProgress(curID); ok {
+				pct := int(math.Round(p.Percent))
+				load = &LoadInfo{
+					TrackID:   curID,
+					Stage:     p.Stage,
+					Percent:   pct,
+					SpeedBPS:  p.SpeedBPS,
+					Buffering: p.Stage == "downloading",
+				}
+			}
+		}
+	}
 	return StateSnapshot{
 		Target:          h.target,
 		Queue:           q,
@@ -196,6 +278,7 @@ func (h *Hub) snapshotLocked() StateSnapshot {
 		Position:        h.position,
 		Volume:          h.volume,
 		MaxRemoteVolume: maxVol,
+		Load:            load,
 		Devices:         devs,
 	}
 }
@@ -246,6 +329,7 @@ func (h *Hub) RegisterDevice(id, name string, ws *websocket.Conn) {
 			Volume:          0,
 			VolumeKnown:     false,
 			MaxRemoteVolume: MaxRemoteDeviceVolume,
+			LoadPct:         -1,
 			LastSeen:        time.Now().Unix(),
 		},
 		ws: ws,
@@ -301,6 +385,10 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		BTConnected     bool   `json:"bt_connected"`
 		A2DPReady       bool   `json:"a2dp_ready"`
 		NetMode         string `json:"net_mode"`
+		LoadPct         *int   `json:"load_pct"`
+		LoadBPS         int64  `json:"load_bps"`
+		Buffering       bool   `json:"buffering"`
+		Stalled         bool   `json:"stalled"`
 		Action          string `json:"action"`
 		Message         string `json:"message"`
 		Skip            bool   `json:"skip"`
@@ -348,6 +436,14 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		dc.info.BTConnected = msg.BTConnected
 		dc.info.A2DPReady = msg.A2DPReady
 		dc.info.NetMode = msg.NetMode
+		if msg.LoadPct != nil {
+			dc.info.LoadPct = *msg.LoadPct
+		} else {
+			dc.info.LoadPct = -1
+		}
+		dc.info.LoadBPS = msg.LoadBPS
+		dc.info.Buffering = msg.Buffering
+		dc.info.Stalled = msg.Stalled
 		if h.target == devID {
 			prevStatus := h.status
 			h.status = dc.info.Status

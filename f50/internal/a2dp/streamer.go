@@ -147,6 +147,17 @@ func readBTLinkQuality(mac string) int {
 	return -1
 }
 
+// StreamLoad reports live HTTP stream download progress, speed, and stall state.
+type StreamLoad struct {
+	Active    bool  `json:"active"`
+	Buffering bool  `json:"buffering"`
+	Stalled   bool  `json:"stalled"`
+	Percent   int   `json:"percent"`   // 0..100, or -1 if Content-Length unknown
+	Loaded    int64 `json:"loaded"`    // bytes read from server so far
+	Total     int64 `json:"total"`     // Content-Length, or -1 if unknown
+	SpeedBPS  int64 `json:"speed_bps"` // recent download speed in bytes/sec
+}
+
 // Streamer acquires the BlueZ MediaTransport1 socket and streams ffmpeg SBC frames wrapped in RTP.
 type Streamer struct {
 	ep             *Endpoint
@@ -160,6 +171,19 @@ type Streamer struct {
 	startCh        chan struct{}
 	btTier         int
 	lastCongestion time.Time
+
+	loadMu          sync.Mutex
+	loadActive      bool
+	loadFirstPkt    bool
+	loadEOF         bool
+	loadStartedAt   time.Time
+	loadLastReadAt  time.Time
+	loadLastWriteAt time.Time
+	loadLoaded      int64
+	loadTotal       int64
+	loadWinBytes    int64
+	loadWinStart    time.Time
+	loadSpeedBPS    int64
 }
 
 func (s *Streamer) selectQualityTier(mac string) (tier int, lq int) {
@@ -260,6 +284,164 @@ func (s *Streamer) IsStreaming() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.streaming
+}
+
+func (s *Streamer) resetLoad(active bool) {
+	now := time.Now()
+	s.loadMu.Lock()
+	s.loadActive = active
+	s.loadFirstPkt = false
+	s.loadEOF = false
+	s.loadStartedAt = now
+	s.loadLastReadAt = time.Time{}
+	s.loadLastWriteAt = time.Time{}
+	s.loadLoaded = 0
+	s.loadTotal = -1
+	s.loadWinBytes = 0
+	s.loadWinStart = now
+	s.loadSpeedBPS = 0
+	s.loadMu.Unlock()
+}
+
+func (s *Streamer) setLoadTotal(total int64) {
+	s.loadMu.Lock()
+	s.loadTotal = total
+	s.loadMu.Unlock()
+}
+
+func (s *Streamer) recordLoadRead(n int64) {
+	if n <= 0 {
+		return
+	}
+	now := time.Now()
+	s.loadMu.Lock()
+	s.loadLoaded += n
+	s.loadLastReadAt = now
+	s.loadWinBytes += n
+	dt := now.Sub(s.loadWinStart).Seconds()
+	if dt >= 0.35 {
+		s.loadSpeedBPS = int64(float64(s.loadWinBytes) / dt)
+		s.loadWinBytes = 0
+		s.loadWinStart = now
+	} else if s.loadSpeedBPS == 0 && dt >= 0.05 {
+		s.loadSpeedBPS = int64(float64(s.loadWinBytes) / dt)
+	}
+	s.loadMu.Unlock()
+}
+
+func (s *Streamer) markLoadEOF() {
+	s.loadMu.Lock()
+	s.loadEOF = true
+	s.loadSpeedBPS = 0
+	if s.loadTotal <= 0 && s.loadLoaded > 0 {
+		s.loadTotal = s.loadLoaded
+	}
+	s.loadMu.Unlock()
+}
+
+func (s *Streamer) markPacketWritten(t time.Time, first bool) {
+	s.loadMu.Lock()
+	if first {
+		s.loadFirstPkt = true
+	}
+	s.loadLastWriteAt = t
+	s.loadMu.Unlock()
+}
+
+// LoadState returns a snapshot of the current HTTP stream's download/buffering progress.
+func (s *Streamer) LoadState() StreamLoad {
+	now := time.Now()
+	s.loadMu.Lock()
+	defer s.loadMu.Unlock()
+
+	if !s.loadActive {
+		return StreamLoad{Percent: -1, Total: -1}
+	}
+	pct := -1
+	if s.loadTotal > 0 {
+		pct = int(s.loadLoaded * 100 / s.loadTotal)
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+	}
+	if s.loadEOF {
+		pct = 100
+	}
+	speed := s.loadSpeedBPS
+	if s.loadEOF || (!s.loadLastReadAt.IsZero() && now.Sub(s.loadLastReadAt) > 2*time.Second) {
+		speed = 0
+	}
+	buffering := false
+	stalled := false
+	if !s.loadFirstPkt {
+		buffering = true
+		if now.Sub(s.loadStartedAt) > 1500*time.Millisecond {
+			stalled = true
+		}
+	} else if !s.loadLastWriteAt.IsZero() && now.Sub(s.loadLastWriteAt) > 1200*time.Millisecond {
+		buffering = true
+		stalled = true
+	}
+	return StreamLoad{
+		Active:    true,
+		Buffering: buffering,
+		Stalled:   stalled,
+		Percent:   pct,
+		Loaded:    s.loadLoaded,
+		Total:     s.loadTotal,
+		SpeedBPS:  speed,
+	}
+}
+
+// newBufferedStreamReader prefetches up to ~2 MB (64 x 32 KB chunks) ahead of ffmpeg
+// while recording live bytes loaded and download speed for the Web UI progress bar.
+func (s *Streamer) newBufferedStreamReader(ctx context.Context, src io.Reader) io.Reader {
+	pr, pw := io.Pipe()
+	chunks := make(chan []byte, 64)
+
+	go func() {
+		defer close(chunks)
+		for {
+			buf := make([]byte, 32*1024)
+			n, err := src.Read(buf)
+			if n > 0 {
+				s.recordLoadRead(int64(n))
+				select {
+				case chunks <- buf[:n]:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					s.markLoadEOF()
+				}
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer pw.Close()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case chunk, ok := <-chunks:
+				if !ok {
+					return
+				}
+				if _, err := pw.Write(chunk); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	return pr
 }
 
 func (s *Streamer) ElapsedSec() int {
@@ -382,8 +564,10 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 	s.streaming = true
 	s.mu.Unlock()
 	s.elapsedSec.Store(0)
+	s.resetLoad(true)
 	defer func() {
 		cancel()
+		s.resetLoad(false)
 		s.clearStreaming(done)
 	}()
 
@@ -407,6 +591,8 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return false, fmt.Errorf("stream HTTP %d", resp.StatusCode)
 	}
+	s.setLoadTotal(resp.ContentLength)
+	bufferedBody := s.newBufferedStreamReader(ctx, resp.Body)
 
 	volGain := s.ep.streamVolumeGain(musicHeadroom)
 	tier, lq := s.selectQualityTier(s.ep.deviceMACAddr())
@@ -422,7 +608,7 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 		"-b:a", strconv.Itoa(bitrate),
 		"pipe:1",
 	}
-	return s.streamFFmpegWithContext(ctx, args, resp.Body, tier, lq, mtuCap, true)
+	return s.streamFFmpegWithContext(ctx, args, bufferedBody, tier, lq, mtuCap, true)
 }
 
 func (s *Streamer) clearStreaming(done chan struct{}) {
@@ -667,6 +853,7 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 		writeEnd := time.Now()
 		lastWriteTime = writeEnd
 		winWriteBlocked += writeEnd.Sub(writeStart)
+		s.markPacketWritten(writeEnd, seq == 1)
 		if seq == 1 {
 			s.notifyPlaybackStarted()
 		}

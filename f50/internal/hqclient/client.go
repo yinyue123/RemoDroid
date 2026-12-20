@@ -293,7 +293,8 @@ func (c *Client) pushState() {
 	artist := c.artist
 	album := c.album
 	duration := c.duration
-	pos := c.basePos
+	basePos := c.basePos
+	pos := basePos
 	if status == "playing" {
 		pos += c.ep.ElapsedSec()
 	}
@@ -309,6 +310,21 @@ func (c *Client) pushState() {
 		}, pos)
 	}
 
+	load := c.ep.LoadState()
+	loadPct := load.Percent
+	if load.Active && loadPct < 0 && duration > 0 && load.Loaded > 0 {
+		// Seek streams (?start=N) omit Content-Length; estimate buffered % from 160 kbps Opus (~20 KB/s).
+		loadedSec := float64(basePos) + float64(load.Loaded)/20000.0
+		p := int(loadedSec * 100.0 / float64(duration))
+		if p < 0 {
+			p = 0
+		}
+		if p > 100 {
+			p = 100
+		}
+		loadPct = p
+	}
+
 	_ = c.sendJSON(map[string]any{
 		"type":              "state",
 		"status":            status,
@@ -321,6 +337,10 @@ func (c *Client) pushState() {
 		"bt_connected":      epSt.Connected,
 		"a2dp_ready":        epSt.Connected,
 		"net_mode":          netMode,
+		"load_pct":          loadPct,
+		"load_bps":          load.SpeedBPS,
+		"buffering":         load.Buffering,
+		"stalled":           load.Stalled,
 	})
 }
 
@@ -420,7 +440,7 @@ func (c *Client) serveConn(ws *websocket.Conn) {
 
 	go func() {
 		pingTick := time.NewTicker(15 * time.Second)
-		stateTick := time.NewTicker(2 * time.Second)
+		stateTick := time.NewTicker(1 * time.Second)
 		defer pingTick.Stop()
 		defer stateTick.Stop()
 		for {

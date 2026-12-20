@@ -239,7 +239,45 @@
   .lock-btn.active { border-color: #22c55e; color: #4ade80; background: #13281d; }
   .progress-row { display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
   input[type=range] { accent-color: var(--accent); cursor: pointer; }
-  #seek-bar { flex: 1; }
+  #seek-bar {
+    flex: 1; -webkit-appearance: none; appearance: none; height: 6px;
+    border-radius: 999px; background: rgba(255,255,255,0.14); outline: none; margin: 0;
+    transition: box-shadow 0.2s ease;
+  }
+  #seek-bar::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 14px; height: 14px; border-radius: 50%;
+    background: var(--accent); border: 2px solid #fff;
+    box-shadow: 0 1px 5px rgba(0,0,0,0.45); cursor: pointer;
+    transition: transform 0.12s ease;
+  }
+  #seek-bar:hover::-webkit-slider-thumb { transform: scale(1.18); }
+  #seek-bar::-moz-range-thumb {
+    width: 14px; height: 14px; border-radius: 50%;
+    background: var(--accent); border: 2px solid #fff;
+    box-shadow: 0 1px 5px rgba(0,0,0,0.45); cursor: pointer;
+  }
+  #seek-bar.buffering { box-shadow: 0 0 10px rgba(251, 191, 36, 0.35); }
+  .load-status {
+    display: none; align-items: center; gap: 5px; flex-shrink: 0;
+    font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums;
+    padding: 2px 8px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.28); white-space: nowrap;
+  }
+  .load-status.show { display: inline-flex; }
+  .load-status.stalled {
+    background: rgba(251, 191, 36, 0.15); color: #fbbf24;
+    border-color: rgba(251, 191, 36, 0.35);
+  }
+  .load-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+    animation: loadPulse 1.1s ease-in-out infinite;
+  }
+  @keyframes loadPulse {
+    0%, 100% { opacity: 0.3; transform: scale(0.85); }
+    50% { opacity: 1; transform: scale(1.15); }
+  }
 
   .modal-bg {
     position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 50;
@@ -635,6 +673,7 @@
     <div class="progress-row">
       <span id="cur-time">0:00</span>
       <input id="seek-bar" type="range" min="0" max="100" value="0">
+      <span id="load-status" class="load-status"><span class="load-dot"></span><span id="load-status-text"></span></span>
       <span id="tot-time">0:00</span>
     </div>
   </div>
@@ -702,6 +741,12 @@ let lastActiveLyricIdx = -1;
 let userLyricsScrollAt = 0;
 let remotePosBase = 0;
 let remotePosAt = 0;
+let webAudioBuffering = false;
+let webAudioStalled = false;
+let webAudioBufPct = 0;
+let lastWebBufEnd = 0;
+let lastWebBufAt = 0;
+let webAudioSpeedBPS = 0;
 let viewState = { tab: 'home', lib: 'all', yt: 'home', qtab: 'upnext', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
 
 function getSilentWavURL() {
@@ -1059,6 +1104,7 @@ function syncAudioWithState() {
     remotePosBase = state.position || 0;
     remotePosAt = Date.now();
   }
+  renderSeekProgress();
   syncRemoteAudio(cur);
   updateMediaSession(cur);
   syncLyricsWithCurrentTrack(cur);
@@ -1069,6 +1115,117 @@ function syncAudioWithState() {
   });
 }
 
+function fmtSpeed(bps) {
+  if (!bps || bps <= 0) return '0 KB/s';
+  if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).toFixed(1) + ' MB/s';
+  if (bps >= 1024) return Math.round(bps / 1024) + ' KB/s';
+  return Math.round(bps) + ' B/s';
+}
+
+function updateWebAudioBuffered() {
+  if (!audio.duration || !isFinite(audio.duration) || audio.duration <= 0) {
+    webAudioBufPct = 0;
+    return;
+  }
+  let bufEnd = 0;
+  try {
+    const t = audio.currentTime || 0;
+    for (let i = 0; i < audio.buffered.length; i++) {
+      const s = audio.buffered.start(i);
+      const e = audio.buffered.end(i);
+      if (t >= s - 1 && t <= e + 1) {
+        bufEnd = Math.max(bufEnd, e);
+      }
+      if (i === audio.buffered.length - 1 && bufEnd === 0) {
+        bufEnd = e;
+      }
+    }
+  } catch {}
+  const now = Date.now();
+  if (bufEnd > lastWebBufEnd && lastWebBufAt > 0) {
+    const dt = (now - lastWebBufAt) / 1000;
+    if (dt >= 0.25) {
+      // Estimate speed assuming ~160 kbps (~20 KB/s) Opus audio stream
+      webAudioSpeedBPS = Math.round(((bufEnd - lastWebBufEnd) * 20000) / dt);
+      lastWebBufEnd = bufEnd;
+      lastWebBufAt = now;
+    }
+  } else if (lastWebBufAt === 0 || bufEnd < lastWebBufEnd) {
+    lastWebBufEnd = bufEnd;
+    lastWebBufAt = now;
+  } else if (now - lastWebBufAt > 2000) {
+    webAudioSpeedBPS = 0;
+  }
+  webAudioBufPct = Math.max(0, Math.min(100, (bufEnd / audio.duration) * 100));
+}
+
+function renderSeekProgress() {
+  const bar = $('seek-bar');
+  const maxVal = parseFloat(bar.max) || 100;
+  const curVal = parseFloat(bar.value) || 0;
+  const playedPct = Math.max(0, Math.min(100, (curVal / maxVal) * 100));
+
+  const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
+  const srvLoad = (state.load && cur && state.load.track_id === cur.id) ? state.load : null;
+
+  let loadedPct = playedPct;
+  let buffering = false;
+  let stalled = false;
+  let speedBPS = 0;
+  let stage = '';
+
+  if (srvLoad && srvLoad.stage === 'downloading') {
+    stage = 'downloading';
+    loadedPct = Math.max(0, Math.min(100, srvLoad.percent || 0));
+    speedBPS = srvLoad.speed_bps || 0;
+    buffering = true;
+    stalled = !!srvLoad.stalled;
+  } else if (state.target === 'web') {
+    updateWebAudioBuffered();
+    loadedPct = Math.max(playedPct, webAudioBufPct);
+    buffering = webAudioBuffering;
+    stalled = webAudioStalled;
+    speedBPS = webAudioSpeedBPS;
+    if (srvLoad && srvLoad.stage === 'cached' && loadedPct === 0 && state.status === 'idle') {
+      loadedPct = 0;
+    }
+  } else if (srvLoad) {
+    stage = srvLoad.stage || '';
+    if (typeof srvLoad.percent === 'number' && srvLoad.percent >= 0) {
+      loadedPct = Math.max(playedPct, Math.min(100, srvLoad.percent));
+    }
+    speedBPS = srvLoad.speed_bps || 0;
+    buffering = !!srvLoad.buffering;
+    stalled = !!srvLoad.stalled;
+  }
+
+  bar.style.background = `linear-gradient(to right, #ef4444 0%, #ef4444 ${playedPct.toFixed(1)}%, rgba(255,255,255,0.42) ${playedPct.toFixed(1)}%, rgba(255,255,255,0.42) ${loadedPct.toFixed(1)}%, rgba(255,255,255,0.12) ${loadedPct.toFixed(1)}%, rgba(255,255,255,0.12) 100%)`;
+  bar.classList.toggle('buffering', buffering || stalled);
+
+  const badge = $('load-status');
+  const txt = $('load-status-text');
+  if (!cur || state.status === 'idle' && !buffering) {
+    badge.classList.remove('show', 'stalled');
+    return;
+  }
+  if (stage === 'downloading') {
+    const pctStr = Math.round(loadedPct) + '%';
+    txt.textContent = `${stalled ? 'Stalled' : 'Loading'} ${pctStr} · ${fmtSpeed(speedBPS)}`;
+    badge.classList.add('show');
+    badge.classList.toggle('stalled', stalled);
+  } else if (stalled) {
+    txt.textContent = `Stalled · ${fmtSpeed(speedBPS)}`;
+    badge.classList.add('show', 'stalled');
+  } else if (buffering) {
+    const pctPart = (loadedPct > 0 && loadedPct < 100) ? ` ${Math.round(loadedPct)}%` : '';
+    txt.textContent = `Buffering${pctPart} · ${fmtSpeed(speedBPS)}`;
+    badge.classList.add('show');
+    badge.classList.remove('stalled');
+  } else {
+    badge.classList.remove('show', 'stalled');
+  }
+}
+
 audio.addEventListener('timeupdate', () => {
   if (state.target === 'web' && !seeking) {
     if (audio.duration && isFinite(audio.duration)) {
@@ -1077,8 +1234,15 @@ audio.addEventListener('timeupdate', () => {
     }
     $('seek-bar').value = Math.floor(audio.currentTime || 0);
     $('cur-time').textContent = fmtTime(audio.currentTime || 0);
+    renderSeekProgress();
   }
 });
+audio.addEventListener('progress', () => { if (state.target === 'web') renderSeekProgress(); });
+audio.addEventListener('waiting', () => { webAudioBuffering = true; if (state.target === 'web') renderSeekProgress(); });
+audio.addEventListener('stalled', () => { webAudioBuffering = true; webAudioStalled = true; if (state.target === 'web') renderSeekProgress(); });
+audio.addEventListener('playing', () => { webAudioBuffering = false; webAudioStalled = false; if (state.target === 'web') renderSeekProgress(); });
+audio.addEventListener('canplay', () => { webAudioBuffering = false; webAudioStalled = false; if (state.target === 'web') renderSeekProgress(); });
+audio.addEventListener('loadstart', () => { webAudioBufPct = 0; lastWebBufEnd = 0; lastWebBufAt = 0; webAudioSpeedBPS = 0; });
 audio.addEventListener('ended', () => {
   if (state.target === 'web') {
     api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'next' }) }).catch(() => {});
@@ -1348,7 +1512,7 @@ document.addEventListener('pointerdown', e => {
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && volPopOpen) closeVolPopover();
 });
-$('seek-bar').oninput = () => { seeking = true; $('cur-time').textContent = fmtTime($('seek-bar').value); };
+$('seek-bar').oninput = () => { seeking = true; $('cur-time').textContent = fmtTime($('seek-bar').value); renderSeekProgress(); };
 $('seek-bar').onchange = e => {
   seeking = false;
   const pos = parseInt(e.target.value, 10);
