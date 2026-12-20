@@ -480,21 +480,29 @@
     box-shadow: 0 0 12px rgba(255, 59, 92, 0.25);
   }
   .video-panel {
-    position: fixed; right: 16px; bottom: 112px;
-    width: min(92vw, 390px); z-index: 88;
+    position: fixed; right: 14px; bottom: 112px;
+    width: min(calc(100vw - 24px), 420px);
+    max-width: calc(100vw - 16px);
+    max-height: calc(100vh - 136px);
+    max-height: calc(100dvh - 136px);
+    z-index: 88; box-sizing: border-box;
     background: rgba(14, 16, 22, 0.96); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
     border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 14px;
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
     overflow: hidden; display: none; flex-direction: column;
-    transition: width 0.2s ease, transform 0.2s ease;
+    transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s ease;
   }
   .video-panel.open { display: flex; }
-  .video-panel.expanded {
+  .video-panel.square-art {
+    width: min(calc(100vw - 24px), 200px);
+    left: auto; right: 14px; transform: none;
+  }
+  .video-panel.expanded:not(.square-art) {
     left: 50%; right: auto; transform: translateX(-50%);
-    width: min(94vw, 840px);
+    width: min(calc(100vw - 24px), 820px);
   }
   .video-head {
-    display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+    display: flex; align-items: center; gap: 6px; padding: 6px 9px; flex-shrink: 0;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     background: rgba(255, 255, 255, 0.03);
   }
@@ -517,10 +525,16 @@
   .video-head-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .video-stage {
     position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000;
+    flex: 1 1 auto; min-height: 0; overflow: hidden;
     display: flex; align-items: center; justify-content: center;
   }
+  .video-panel.square-art .video-stage { aspect-ratio: 1 / 1; }
   .video-stage video {
-    width: 100%; height: 100%; object-fit: contain; background: #000; display: block;
+    width: 100%; height: 100%;
+    max-width: 100%;
+    max-height: calc(100vh - 180px);
+    max-height: calc(100dvh - 180px);
+    object-fit: contain; background: #000; display: block;
   }
   .video-overlay {
     position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
@@ -560,7 +574,18 @@
     .target-box .vol-pct { min-width: 0; font-size: 11px; color: var(--text); text-align: left; }
     .video-panel, .video-panel.expanded {
       left: 8px; right: 8px; bottom: calc(144px + env(safe-area-inset-bottom));
-      width: auto; max-width: calc(100vw - 16px); transform: none; box-sizing: border-box;
+      width: auto; max-width: calc(100vw - 16px);
+      max-height: calc(100vh - 172px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+      max-height: calc(100dvh - 172px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+      transform: none; box-sizing: border-box;
+    }
+    .video-panel.square-art {
+      left: auto; right: 10px;
+      width: min(176px, 46vw);
+    }
+    .video-stage video {
+      max-height: calc(100vh - 216px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+      max-height: calc(100dvh - 216px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     }
     .track { padding: 7px 8px; gap: 10px; }
     .track img { width: 42px; height: 42px; }
@@ -2932,6 +2957,16 @@ function setVideoOverlay(text) {
   }
 }
 
+function updateVideoAspectLayout() {
+  if (!videoPanel) return;
+  const vw = (videoEl && videoEl.videoWidth) ? videoEl.videoWidth : 0;
+  const vh = (videoEl && videoEl.videoHeight) ? videoEl.videoHeight : 0;
+  // Treat square / vertical album-art tracks (ratio <= 1.2) as compact cover card;
+  // expand cleanly to 16:9 theater view for genuine widescreen MVs (ratio > 1.2).
+  const isSquareArt = !(vw > 0 && vh > 0 && (vw / vh) > 1.2);
+  videoPanel.classList.toggle('square-art', isSquareArt);
+}
+
 function stopVideoStream() {
   videoLoadedID = '';
   if (videoEl) {
@@ -2941,6 +2976,7 @@ function stopVideoStream() {
       videoEl.load();
     } catch (_) {}
   }
+  if (videoPanel) videoPanel.classList.add('square-art');
   setVideoOverlay('');
 }
 
@@ -3010,8 +3046,9 @@ function syncVideoWithState(forceSeek) {
   if (videoTitle) videoTitle.textContent = cur.title || 'Video';
   if (videoLoadedID !== cur.id) {
     videoLoadedID = cur.id;
+    if (videoPanel) videoPanel.classList.add('square-art');
     setVideoBadge('Loading', '');
-    setVideoOverlay('Loading video stream...');
+    setVideoOverlay('Loading video...');
     if (videoEl) {
       videoEl.muted = true;
       videoEl.src = '/api/video/' + encodeURIComponent(cur.id);
@@ -3050,10 +3087,16 @@ if ($('video-fullscreen')) {
 if (videoEl) {
   videoEl.addEventListener('loadedmetadata', () => {
     if (!videoEnabled) return;
+    updateVideoAspectLayout();
     syncVideoClock(true);
+  });
+  videoEl.addEventListener('resize', () => {
+    if (!videoEnabled) return;
+    updateVideoAspectLayout();
   });
   videoEl.addEventListener('playing', () => {
     if (!videoEnabled) return;
+    updateVideoAspectLayout();
     setVideoOverlay('');
     setVideoBadge('Synced', 'synced');
   });
