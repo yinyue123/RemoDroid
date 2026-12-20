@@ -540,14 +540,14 @@
 
   <section id="tab-gemini" style="display:none;">
     <div class="card" style="text-align:center;padding:28px 20px;">
-      <h3 style="margin-top:0;font-size:20px;">Gemini Live 实时语音对话</h3>
-      <p class="muted" id="gem-call-status" style="margin:8px 0 20px;font-size:15px;">点击下方按钮开始通话（支持随时打断）</p>
+      <h3 style="margin-top:0;font-size:20px;">Gemini Live Voice</h3>
+      <p class="muted" id="gem-call-status" style="margin:8px 0 20px;font-size:15px;">Tap below to start a live voice call (barge-in supported)</p>
       <div style="max-width:280px;margin:0 auto 20px;height:8px;background:var(--border);border-radius:999px;overflow:hidden;">
         <div id="gem-mic-bar" style="height:100%;width:0%;background:var(--green);transition:width 60ms linear;"></div>
       </div>
       <div class="row" style="justify-content:center;gap:12px;margin-bottom:0;">
-        <button id="gem-call-btn" class="btn primary" style="min-width:160px;padding:12px 24px;font-size:16px;">开始通话</button>
-        <button id="gem-mute-btn" class="btn" style="display:none;padding:12px 18px;font-size:15px;">静音</button>
+        <button id="gem-call-btn" class="btn primary" style="min-width:160px;padding:12px 24px;font-size:16px;">Start Call</button>
+        <button id="gem-mute-btn" class="btn" style="display:none;padding:12px 18px;font-size:15px;">Mute</button>
       </div>
     </div>
   </section>
@@ -625,7 +625,7 @@
         <button id="btn-lock-remote" class="btn sm lock-btn" title="Lock Screen Remote (iOS/Mobile)" aria-label="Lock Screen Remote">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
         </button>
-        <span id="vol-wrap" class="vol-wrap" title="点击展开长音量条精确调节">
+        <span id="vol-wrap" class="vol-wrap" title="Click to expand precision volume slider">
           <input id="vol-bar" type="range" min="0" max="100" value="30" style="width:76px;" title="Volume (Car web cap: 60%)">
           <span id="vol-pct" class="vol-pct">30%</span>
         </span>
@@ -640,22 +640,22 @@
   </div>
 </div>
 
-<div id="vol-popover" class="vol-popover" role="dialog" aria-label="精确音量调节">
+<div id="vol-popover" class="vol-popover" role="dialog" aria-label="Precision Volume Control">
   <div class="vol-pop-head">
     <div class="vol-pop-title">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
-      <strong>音量</strong>
-      <span id="vol-pop-hint">网页上限 60%</span>
+      <strong>Volume</strong>
+      <span id="vol-pop-hint">Web cap 60%</span>
     </div>
     <span id="vol-pop-pct" class="vol-pop-pct">30%</span>
   </div>
   <div class="vol-pop-row">
-    <button id="vol-step-down" class="vol-step-btn" type="button" aria-label="音量减 2%">−</button>
+    <button id="vol-step-down" class="vol-step-btn" type="button" aria-label="Volume down 2%">−</button>
     <div class="vol-pop-slider-wrap">
       <div id="vol-pop-cap-tick" class="vol-pop-cap-tick"></div>
       <input id="vol-pop-bar" type="range" min="0" max="100" value="30">
     </div>
-    <button id="vol-step-up" class="vol-step-btn" type="button" aria-label="音量加 2%">+</button>
+    <button id="vol-step-up" class="vol-step-btn" type="button" aria-label="Volume up 2%">+</button>
   </div>
 </div>
 
@@ -1028,8 +1028,8 @@ function syncAudioWithState() {
     renderVolumeControls(curVol, remoteCap);
   }
   $('vol-bar').title = state.target !== 'web'
-    ? `车机音量 ${curVol}%（网页安全上限 ${remoteCap}%，更高请车内手动调）`
-    : `音量 ${curVol}%`;
+    ? `Car volume ${curVol}% (web cap ${remoteCap}%, adjust higher in car)`
+    : `Volume ${curVol}%`;
   audio.volume = Math.max(0, Math.min(1, curVol / 100));
 
   // Local browser audio engine
@@ -1148,12 +1148,12 @@ function renderVolumeControls(vol, cap) {
       $('vol-pop-cap-tick').style.display = 'block';
       $('vol-pop-cap-tick').style.left = cap + '%';
       $('vol-pop-hint').textContent = isHigh
-        ? `当前手动高于 ${cap}%，调大请车内滚轮`
-        : `网页上限 ${cap}%，更高请车内调`;
+        ? `Manual >${cap}% · use car wheel to raise`
+        : `Web cap ${cap}% · adjust higher in car`;
     } else {
       popBar.style.background = `linear-gradient(to right, ${fillColor} 0%, ${fillColor} ${vol}%, rgba(255,255,255,0.2) ${vol}%, rgba(255,255,255,0.2) 100%)`;
       $('vol-pop-cap-tick').style.display = 'none';
-      $('vol-pop-hint').textContent = '浏览器本地音量';
+      $('vol-pop-hint').textContent = 'Browser volume';
     }
     $('vol-pop-pct').textContent = vol + '%';
     $('vol-pop-pct').classList.toggle('manual-high', isHigh);
@@ -1237,7 +1237,7 @@ function handleVolumeAdjust(rawVal, isFinal, coalesceStep) {
     if (curVol > cap) {
       renderVolumeControls(curVol, cap);
       if (isFinal) {
-        showNotice(`当前车机音量 ${curVol}% 已超网页上限 (${cap}%)，调大请用方向盘滚轮`, false);
+        showNotice(`Car volume (${curVol}%) is above web cap (${cap}%). Use car wheel to raise.`, false);
       }
       return;
     }
@@ -1245,7 +1245,7 @@ function handleVolumeAdjust(rawVal, isFinal, coalesceStep) {
     state.volume = v;
     renderVolumeControls(v, cap);
     if (isFinal) {
-      showNotice(`网页音量上限 ${cap}%，超过请手动调节车机`, false);
+      showNotice(`Web volume capped at ${cap}%. Adjust higher in car.`, false);
     }
     sendVolumeCommand(v, isFinal && !coalesceStep);
     return;
@@ -2447,11 +2447,11 @@ function stopGeminiCall(reason) {
   if (gemCtx) { try { gemCtx.close(); } catch (_) {} gemCtx = null; }
   gemMuted = false;
   $('gem-mic-bar').style.width = '0%';
-  $('gem-call-btn').textContent = '开始通话';
+  $('gem-call-btn').textContent = 'Start Call';
   $('gem-call-btn').classList.add('primary');
   $('gem-mute-btn').style.display = 'none';
-  $('gem-mute-btn').textContent = '静音';
-  setGemStatus(reason || '通话已结束，点击开始新通话');
+  $('gem-mute-btn').textContent = 'Mute';
+  setGemStatus(reason || 'Call ended. Tap to start a new call.');
 }
 
 function downsampleTo16kInt16(floatBuf, srcRate) {
@@ -2495,10 +2495,10 @@ function playGemPCM24k(arrayBuf) {
 async function startGeminiCall() {
   if (gemWS) { stopGeminiCall(); return; }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    return setGemStatus('当前浏览器不支持麦克风（需 HTTPS 环境）', 'var(--accent)');
+    return setGemStatus('Microphone not supported in this browser (HTTPS required)', 'var(--accent)');
   }
-  $('gem-call-btn').textContent = '连接中...';
-  setGemStatus('正在请求麦克风权限并连接 Gemini Live...');
+  $('gem-call-btn').textContent = 'Connecting...';
+  setGemStatus('Requesting microphone access & connecting to Gemini Live...');
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     gemCtx = new AudioCtx();
@@ -2507,7 +2507,7 @@ async function startGeminiCall() {
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
     });
   } catch (e) {
-    return stopGeminiCall('无法打开麦克风: ' + e.message);
+    return stopGeminiCall('Failed to open microphone: ' + e.message);
   }
 
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
@@ -2515,16 +2515,16 @@ async function startGeminiCall() {
   ws.binaryType = 'arraybuffer';
   gemWS = ws;
 
-  ws.onopen = () => setGemStatus('已连上 HQNode，等待 Gemini 响应...');
-  ws.onerror = () => stopGeminiCall('WebSocket 连接失败');
-  ws.onclose = () => { if (gemWS === ws) stopGeminiCall('通话已断开'); };
+  ws.onopen = () => setGemStatus('Connected to HQNode, waiting for Gemini...');
+  ws.onerror = () => stopGeminiCall('WebSocket connection failed');
+  ws.onclose = () => { if (gemWS === ws) stopGeminiCall('Call disconnected'); };
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'ready') {
-          setGemStatus('通话中 · 直接说话即可', 'var(--green)');
-          $('gem-call-btn').textContent = '挂断';
+          setGemStatus('In call · Speak anytime', 'var(--green)');
+          $('gem-call-btn').textContent = 'Hang Up';
           $('gem-call-btn').classList.remove('primary');
           $('gem-mute-btn').style.display = 'inline-block';
           const source = gemCtx.createMediaStreamSource(gemStream);
@@ -2548,7 +2548,7 @@ async function startGeminiCall() {
         } else if (msg.type === 'interrupted') {
           flushGemPlayback();
         } else if (msg.type === 'error') {
-          stopGeminiCall('Gemini 报错: ' + msg.message);
+          stopGeminiCall('Gemini error: ' + msg.message);
         }
       } catch (_) {}
     } else if (ev.data instanceof ArrayBuffer) {
@@ -2560,7 +2560,7 @@ async function startGeminiCall() {
 $('gem-call-btn').onclick = startGeminiCall;
 $('gem-mute-btn').onclick = () => {
   gemMuted = !gemMuted;
-  $('gem-mute-btn').textContent = gemMuted ? '取消静音' : '静音';
+  $('gem-mute-btn').textContent = gemMuted ? 'Unmute' : 'Mute';
 };
 
 // Auth modal
