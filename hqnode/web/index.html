@@ -466,6 +466,67 @@
     width: 17px; height: 17px; fill: none; stroke: currentColor;
     stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round;
   }
+  .video-toggle-btn {
+    border-color: var(--border); color: var(--muted);
+    transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
+  }
+  .video-toggle-btn svg { width: 16px; height: 16px; fill: none !important; stroke: currentColor; stroke-width: 2; }
+  .video-toggle-btn:hover { color: #fff; }
+  .video-toggle-btn.on {
+    border-color: rgba(255, 59, 92, 0.72);
+    background: rgba(255, 59, 92, 0.18);
+    color: #ff6b81;
+    box-shadow: 0 0 12px rgba(255, 59, 92, 0.25);
+  }
+  .video-panel {
+    position: fixed; right: 16px; bottom: 112px;
+    width: min(92vw, 390px); z-index: 88;
+    background: rgba(14, 16, 22, 0.96); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 14px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+    overflow: hidden; display: none; flex-direction: column;
+    transition: width 0.2s ease, transform 0.2s ease;
+  }
+  .video-panel.open { display: flex; }
+  .video-panel.expanded {
+    left: 50%; right: auto; transform: translateX(-50%);
+    width: min(94vw, 840px);
+  }
+  .video-head {
+    display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.03);
+  }
+  .video-title {
+    flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: #e2e8f0;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .video-badge {
+    font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.16); color: #7dd3fc; flex-shrink: 0;
+  }
+  .video-badge.synced { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
+  .video-badge.err { background: rgba(239, 68, 68, 0.16); color: #f87171; }
+  .video-head-btn {
+    width: 26px; height: 26px; padding: 0; border-radius: 7px; border: 1px solid rgba(255,255,255,0.12);
+    background: rgba(255,255,255,0.06); color: #cbd5e1; cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .video-head-btn:hover { background: rgba(255,255,255,0.14); color: #fff; }
+  .video-head-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .video-stage {
+    position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .video-stage video {
+    width: 100%; height: 100%; object-fit: contain; background: #000; display: block;
+  }
+  .video-overlay {
+    position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.55); color: #e2e8f0; font-size: 13px; font-weight: 500;
+    padding: 12px; text-align: center; pointer-events: none;
+  }
+  .video-overlay.show { display: flex; }
   .lyrics-source { margin-top: 28px; font-size: 12px; color: var(--muted); text-align: center; }
   .now-playing { cursor: pointer; }
 
@@ -484,13 +545,17 @@
     .player-bar { padding: 8px 12px calc(8px + env(safe-area-inset-bottom)) 12px; }
     .player-top { gap: 8px; row-gap: 8px; align-items: center; }
     .now-playing { flex: 1 0 100%; order: 1; }
-    .target-box { order: 2; flex: 1; min-width: 0; width: auto; justify-content: flex-start; gap: 6px; }
-    .controls { order: 3; flex-shrink: 0; gap: 6px; }
-    .controls button.btn { width: 34px; height: 34px; }
-    .controls button.btn.primary { width: 38px; height: 38px; }
-    .target-box .vol-wrap { padding: 2px 4px; gap: 4px; }
-    .target-box #vol-bar { width: 50px !important; }
-    .target-box .vol-pct { min-width: 24px; font-size: 10.5px; }
+    .target-box { order: 2; flex: 1; min-width: 0; width: auto; justify-content: flex-start; gap: 5px; }
+    .controls { order: 3; flex-shrink: 0; gap: 5px; }
+    .controls button.btn { width: 32px; height: 32px; }
+    .controls button.btn.primary { width: 36px; height: 36px; }
+    .target-box .vol-wrap { padding: 2px 3px; gap: 3px; }
+    .target-box #vol-bar { width: 42px !important; }
+    .target-box .vol-pct { min-width: 22px; font-size: 10px; }
+    .video-panel, .video-panel.expanded {
+      left: 8px; right: 8px; bottom: calc(144px + env(safe-area-inset-bottom));
+      width: auto; transform: none;
+    }
     .track { padding: 7px 8px; gap: 10px; }
     .track img { width: 42px; height: 42px; }
     .track .dur { display: none; }
@@ -725,6 +790,7 @@
       </div>
 
       <div class="controls">
+        <button id="btn-video" class="btn sm video-toggle-btn" type="button" title="Video OFF (Data Saver)" aria-label="Toggle Video" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="2.5" y="5.5" width="13.5" height="13" rx="2.5"/><path d="M16 10l5.5-3v10L16 14z"/></svg></button>
         <button id="btn-prev" class="btn sm" title="Previous" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
         <button id="btn-play" class="btn primary sm" title="Play" aria-label="Play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button>
         <button id="btn-next" class="btn sm" title="Next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zm10-12v12h2V6h-2z"/></svg></button>
@@ -829,6 +895,26 @@
   </div>
 </div>
 
+<div id="video-panel" class="video-panel" aria-hidden="true">
+  <div class="video-head">
+    <span id="video-badge" class="video-badge">Syncing</span>
+    <span id="video-title" class="video-title">Video</span>
+    <button id="video-expand" class="video-head-btn" type="button" title="Toggle Theater Size" aria-label="Toggle Theater Size">
+      <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+    </button>
+    <button id="video-fullscreen" class="video-head-btn" type="button" title="Fullscreen" aria-label="Fullscreen">
+      <svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+    </button>
+    <button id="video-close" class="video-head-btn" type="button" title="Close Video (Data Saver)" aria-label="Close Video">
+      <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+  </div>
+  <div class="video-stage">
+    <video id="video-el" muted playsinline webkit-playsinline preload="auto"></video>
+    <div id="video-overlay" class="video-overlay">Loading video...</div>
+  </div>
+</div>
+
 <audio id="audio-el" preload="auto"></audio>
 <audio id="remote-audio-el" preload="auto" loop playsinline x-webkit-airplay="deny"></audio>
 
@@ -869,6 +955,9 @@ let userLyricsScrollAt = 0;
 let remotePosBase = 0;
 let remotePosAt = 0;
 let remotePosTrackID = '';
+let videoEnabled = false;
+let videoLoadedID = '';
+let videoExpanded = false;
 let webAudioBuffering = false;
 let webAudioStalled = false;
 let webAudioBufPct = 0;
@@ -1230,6 +1319,7 @@ function syncAudioWithState() {
   syncRemoteAudio(cur);
   updateMediaSession(cur);
   syncLyricsWithCurrentTrack(cur);
+  syncVideoWithState(false);
 
   renderTrackList($('queue-list'), state.queue, idx => {
     primeRemoteAudio();
@@ -1868,6 +1958,7 @@ $('seek-bar').onchange = e => {
     remotePosAt = Date.now();
     api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'seek', value: pos }) }).catch(() => {});
   }
+  syncVideoClock(true);
 };
 
 // Search
@@ -2808,6 +2899,169 @@ function updateActiveLyricLine(forceScroll) {
   }
 }
 setInterval(() => updateActiveLyricLine(false), 250);
+
+// On-demand synced browser video stream (default OFF for zero data usage)
+const videoEl = $('video-el');
+const videoPanel = $('video-panel');
+const videoOverlay = $('video-overlay');
+const videoBadge = $('video-badge');
+const videoTitle = $('video-title');
+const btnVideo = $('btn-video');
+
+function setVideoBadge(text, cls) {
+  if (!videoBadge) return;
+  videoBadge.textContent = text;
+  videoBadge.className = 'video-badge' + (cls ? ' ' + cls : '');
+}
+
+function setVideoOverlay(text) {
+  if (!videoOverlay) return;
+  if (text) {
+    videoOverlay.textContent = text;
+    videoOverlay.classList.add('show');
+  } else {
+    videoOverlay.classList.remove('show');
+  }
+}
+
+function stopVideoStream() {
+  videoLoadedID = '';
+  if (videoEl) {
+    try {
+      videoEl.pause();
+      videoEl.removeAttribute('src');
+      videoEl.load();
+    } catch (_) {}
+  }
+  setVideoOverlay('');
+}
+
+function setVideoEnabled(on) {
+  videoEnabled = !!on;
+  if (btnVideo) {
+    btnVideo.classList.toggle('on', videoEnabled);
+    btnVideo.setAttribute('aria-pressed', videoEnabled ? 'true' : 'false');
+    btnVideo.title = videoEnabled ? 'Video ON (Click to Turn Off)' : 'Video OFF (Data Saver)';
+  }
+  if (videoPanel) {
+    videoPanel.classList.toggle('open', videoEnabled);
+    videoPanel.setAttribute('aria-hidden', videoEnabled ? 'false' : 'true');
+  }
+  if (!videoEnabled) {
+    stopVideoStream();
+    return;
+  }
+  syncVideoWithState(true);
+}
+
+function syncVideoClock(forceSeek) {
+  if (!videoEnabled || !videoEl || !videoLoadedID) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    if (!videoEl.paused) videoEl.pause();
+    return;
+  }
+  if (videoEl.readyState < 1) return;
+  const targetSec = Math.max(0, currentPlaybackPosMs() / 1000);
+  const dur = isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0;
+  const clampedTarget = dur > 0 ? Math.min(targetSec, Math.max(0, dur - 0.25)) : targetSec;
+
+  if (state.status === 'playing') {
+    const drift = clampedTarget - (videoEl.currentTime || 0);
+    if (forceSeek || Math.abs(drift) > 1.5) {
+      try { videoEl.currentTime = clampedTarget; } catch (_) {}
+      videoEl.playbackRate = 1.0;
+    } else if (Math.abs(drift) > 0.35) {
+      videoEl.playbackRate = drift > 0 ? 1.08 : 0.92;
+    } else {
+      videoEl.playbackRate = 1.0;
+    }
+    videoEl.muted = true;
+    if (videoEl.paused) {
+      videoEl.play().catch(() => {});
+    }
+  } else {
+    videoEl.playbackRate = 1.0;
+    if (!videoEl.paused) videoEl.pause();
+    if (forceSeek || Math.abs((videoEl.currentTime || 0) - clampedTarget) > 0.5) {
+      try { videoEl.currentTime = clampedTarget; } catch (_) {}
+    }
+    setVideoBadge('Paused', '');
+  }
+}
+
+function syncVideoWithState(forceSeek) {
+  if (!videoEnabled) return;
+  const cur = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index] : null;
+  if (!cur || !cur.id) {
+    if (videoTitle) videoTitle.textContent = 'No track playing';
+    setVideoBadge('Idle', '');
+    stopVideoStream();
+    setVideoOverlay('Play a song or video to display stream');
+    return;
+  }
+  if (videoTitle) videoTitle.textContent = cur.title || 'Video';
+  if (videoLoadedID !== cur.id) {
+    videoLoadedID = cur.id;
+    setVideoBadge('Loading', '');
+    setVideoOverlay('Loading video stream...');
+    if (videoEl) {
+      videoEl.muted = true;
+      videoEl.src = '/api/video/' + encodeURIComponent(cur.id);
+      videoEl.load();
+    }
+    return;
+  }
+  syncVideoClock(forceSeek);
+}
+
+if (btnVideo) {
+  btnVideo.onclick = () => setVideoEnabled(!videoEnabled);
+}
+if ($('video-close')) {
+  $('video-close').onclick = () => setVideoEnabled(false);
+}
+if ($('video-expand')) {
+  $('video-expand').onclick = () => {
+    videoExpanded = !videoExpanded;
+    if (videoPanel) videoPanel.classList.toggle('expanded', videoExpanded);
+  };
+}
+if ($('video-fullscreen')) {
+  $('video-fullscreen').onclick = () => {
+    if (!videoEl) return;
+    if (videoEl.requestFullscreen) videoEl.requestFullscreen().catch(() => {});
+    else if (videoEl.webkitEnterFullscreen) videoEl.webkitEnterFullscreen();
+  };
+}
+if (videoEl) {
+  videoEl.addEventListener('loadedmetadata', () => {
+    if (!videoEnabled) return;
+    syncVideoClock(true);
+  });
+  videoEl.addEventListener('playing', () => {
+    if (!videoEnabled) return;
+    setVideoOverlay('');
+    setVideoBadge('Synced', 'synced');
+  });
+  videoEl.addEventListener('waiting', () => {
+    if (!videoEnabled) return;
+    setVideoBadge('Buffering', '');
+  });
+  videoEl.addEventListener('error', () => {
+    if (!videoEnabled || !videoLoadedID) return;
+    setVideoBadge('Unavailable', 'err');
+    setVideoOverlay('Video stream unavailable for this track');
+  });
+}
+document.addEventListener('visibilitychange', () => {
+  if (!videoEnabled) return;
+  if (document.visibilityState === 'hidden') {
+    if (videoEl && !videoEl.paused) videoEl.pause();
+  } else {
+    syncVideoClock(true);
+  }
+});
+setInterval(() => syncVideoClock(false), 500);
 
 async function syncLyricsWithCurrentTrack(cur, forceRefresh) {
   if ($('tab-queue').style.display === 'none' || currentQueueSubtab !== 'lyrics') return;

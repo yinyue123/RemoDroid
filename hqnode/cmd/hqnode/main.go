@@ -92,6 +92,12 @@ func main() {
 	geminiMgr := gemini.NewManager(configDir)
 	geminiMgr.SetDialContext(netMgr.DialContext)
 	imgProxy := newImageProxy(filepath.Join(cacheDir, "img"), netMgr.DialContext)
+	videoProxy := newVideoStreamProxy(
+		ytmClient.CookiesPath,
+		netMgr.ProxyEnv,
+		func() string { return netMgr.Status().ActiveOutbound },
+		netMgr.DialContext,
+	)
 	lrcClient := newLRCLIBClient(netMgr.DialContext)
 
 	serveCached := func(w http.ResponseWriter, r *http.Request, key string, errStatus int, fetch func() (any, error)) {
@@ -1017,6 +1023,9 @@ func main() {
 
 	// Proxied image endpoint for YouTube/Google thumbnails (routes via outbound interface + disk cache)
 	mux.HandleFunc("/api/img", requireAuth(imgProxy.ServeHTTP))
+
+	// On-demand Range-proxied video stream endpoint (zero bandwidth unless browser enables video)
+	mux.HandleFunc("/api/video/", requireAuth(videoProxy.ServeHTTP))
 
 	// Audio stream endpoint (supports HTTP Range for browsers and ?start=<sec> for F50 seeking)
 	mux.HandleFunc("/api/stream/", requireAuth(func(w http.ResponseWriter, r *http.Request) {
