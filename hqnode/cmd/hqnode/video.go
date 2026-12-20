@@ -21,7 +21,9 @@ import (
 )
 
 const (
-	videoFormatSelector = "bestvideo[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][height<=720]/bestvideo[height<=720]/best[height<=720]/18"
+	// Prefer standard progressive MP4 (ftypmp42 with moov atom, e.g. itag 22/18) so iOS Safari,
+	// Tesla Chromium, and desktop browsers can play and Range-seek natively without MSE.
+	videoFormatSelector = "best[ext=mp4][vcodec^=avc1][protocol=https][height<=720]/18/best[ext=mp4][protocol=https]/best[ext=mp4]"
 	videoCacheMaxTTL    = 2 * time.Hour
 )
 
@@ -71,9 +73,24 @@ func newVideoStreamProxy(
 		ytdlpBin:    "yt-dlp",
 		envWrapper:  envWrapper,
 		activeIface: activeIface,
-		client:      &http.Client{Transport: tr},
-		cache:       map[string]*videoStreamEntry{},
-		inFlight:    map[string]*videoResolveFlight{},
+		client: &http.Client{
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("too many redirects")
+				}
+				if len(via) > 0 {
+					for _, h := range []string{"Range", "If-Range", "User-Agent"} {
+						if v := via[0].Header.Get(h); v != "" && req.Header.Get(h) == "" {
+							req.Header.Set(h, v)
+						}
+					}
+				}
+				return nil
+			},
+		},
+		cache:    map[string]*videoStreamEntry{},
+		inFlight: map[string]*videoResolveFlight{},
 	}
 	vp.resolveFn = vp.resolveViaYTDLP
 	return vp

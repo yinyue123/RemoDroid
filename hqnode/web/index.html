@@ -166,6 +166,7 @@
   .target-box { display: flex; align-items: center; gap: 8px; }
   .vol-wrap { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; padding: 4px 6px; border-radius: 8px; transition: background 0.15s; -webkit-tap-highlight-color: transparent; }
   .vol-wrap:hover { background: rgba(255,255,255,0.06); }
+  .vol-wrap .vol-ico { display: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; color: var(--muted); flex-shrink: 0; }
   .vol-wrap.vol-narrow #vol-bar { pointer-events: none; }
   .vol-pct { font-size: 11px; color: var(--muted); min-width: 28px; text-align: right; font-variant-numeric: tabular-nums; }
   .vol-pct.manual-high { color: #fbbf24; font-weight: 600; }
@@ -542,19 +543,24 @@
     .pl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
     .shelf-card { flex: 0 0 134px; }
     .shelf-title { font-size: 17px; margin-bottom: 10px; }
-    .player-bar { padding: 8px 12px calc(8px + env(safe-area-inset-bottom)) 12px; }
-    .player-top { gap: 8px; row-gap: 8px; align-items: center; }
+    .player-bar { padding: 8px 10px calc(8px + env(safe-area-inset-bottom)) 10px; max-width: 100%; overflow: hidden; }
+    .player-top { gap: 6px; row-gap: 8px; align-items: center; max-width: 100%; }
     .now-playing { flex: 1 0 100%; order: 1; }
-    .target-box { order: 2; flex: 1; min-width: 0; width: auto; justify-content: flex-start; gap: 5px; }
-    .controls { order: 3; flex-shrink: 0; gap: 5px; }
-    .controls button.btn { width: 32px; height: 32px; }
-    .controls button.btn.primary { width: 36px; height: 36px; }
-    .target-box .vol-wrap { padding: 2px 3px; gap: 3px; }
-    .target-box #vol-bar { width: 42px !important; }
-    .target-box .vol-pct { min-width: 22px; font-size: 10px; }
+    .target-box { order: 2; flex: 1; min-width: 0; width: auto; justify-content: flex-start; gap: 4px; }
+    .target-btn, .lock-btn, .qual-btn { width: 28px; height: 28px; }
+    .controls { order: 3; flex-shrink: 0; gap: 4px; }
+    .controls button.btn { width: 30px; height: 30px; padding: 0; }
+    .controls button.btn.primary { width: 34px; height: 34px; padding: 0; }
+    .target-box .vol-wrap {
+      height: 28px; padding: 0 7px; gap: 4px;
+      border: 1px solid var(--border); background: #1d222d; border-radius: 8px;
+    }
+    .target-box .vol-wrap .vol-ico { display: block; }
+    .target-box #vol-bar { display: none !important; }
+    .target-box .vol-pct { min-width: 0; font-size: 11px; color: var(--text); text-align: left; }
     .video-panel, .video-panel.expanded {
       left: 8px; right: 8px; bottom: calc(144px + env(safe-area-inset-bottom));
-      width: auto; transform: none;
+      width: auto; max-width: calc(100vw - 16px); transform: none; box-sizing: border-box;
     }
     .track { padding: 7px 8px; gap: 10px; }
     .track img { width: 42px; height: 42px; }
@@ -807,6 +813,7 @@
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="4" y1="14" x2="4" y2="10"/><line x1="9" y1="18" x2="9" y2="6"/><line x1="15" y1="20" x2="15" y2="4"/><line x1="20" y1="15" x2="20" y2="9"/></svg>
         </button>
         <span id="vol-wrap" class="vol-wrap" title="Click to expand precision volume slider">
+          <svg class="vol-ico" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
           <input id="vol-bar" type="range" min="0" max="100" value="30" style="width:76px;" title="Volume (Car web cap: 60%)">
           <span id="vol-pct" class="vol-pct">30%</span>
         </span>
