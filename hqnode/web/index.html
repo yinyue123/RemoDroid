@@ -1415,10 +1415,31 @@ function renderTargetControl() {
     b.type = 'button';
     b.className = 'qual-opt' + (activeTarget === id ? ' active' : '');
     const iconColor = dotCls === 'ready' ? '#4ade80' : (dotCls === 'warn' ? '#fbbf24' : 'var(--muted)');
-    b.innerHTML = `<div style="display:flex;align-items:center;gap:10px;min-width:0;">` +
-      `<span style="display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;background:rgba(255,255,255,0.06);color:${iconColor};flex-shrink:0;">${iconSVG}</span>` +
-      `<div style="min-width:0;"><div class="qual-opt-name">${esc(name)}</div><div class="qual-opt-desc">${esc(desc)}</div></div>` +
-      `</div><span class="qual-opt-check">ON</span>`;
+
+    const left = document.createElement('div');
+    left.style.cssText = 'display:flex;align-items:center;gap:10px;min-width:0;';
+    const iconBox = document.createElement('span');
+    iconBox.style.cssText = `display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;background:rgba(255,255,255,0.06);color:${iconColor};flex-shrink:0;`;
+    iconBox.innerHTML = iconSVG;
+    const textBox = document.createElement('div');
+    textBox.style.minWidth = '0';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'qual-opt-name';
+    nameEl.textContent = name;
+    const descEl = document.createElement('div');
+    descEl.className = 'qual-opt-desc';
+    descEl.textContent = desc;
+    textBox.appendChild(nameEl);
+    textBox.appendChild(descEl);
+    left.appendChild(iconBox);
+    left.appendChild(textBox);
+
+    const check = document.createElement('span');
+    check.className = 'qual-opt-check';
+    check.textContent = 'ON';
+
+    b.appendChild(left);
+    b.appendChild(check);
     b.onclick = () => {
       closeTargetPopover();
       api('/api/player/target', { method: 'POST', body: JSON.stringify({ target: id }) })
