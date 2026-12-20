@@ -26,28 +26,37 @@ const (
 	ConfigFile       = "/etc/f50-bt/hqnode.json"
 	CatalogCacheFile = "/etc/f50-bt/catalog_cache.json"
 	CallsCacheFile   = "/etc/f50-bt/calls_cache.json"
+
+	defaultPrimaryFailThreshold = 5
+	defaultPrimaryRetryInterval = 10 * time.Second
+	defaultPrimaryProbeInterval = 2 * time.Minute
+	defaultBackupRetryInterval  = 10 * time.Second
 )
 
 type Config struct {
-	Enabled    bool   `json:"enabled"`
-	ServerURL  string `json:"server_url"`
-	Token      string `json:"token"`
-	DeviceID   string `json:"device_id"`
-	DeviceName string `json:"device_name"`
+	Enabled         bool   `json:"enabled"`
+	ServerURL       string `json:"server_url"`
+	BackupServerURL string `json:"backup_server_url,omitempty"`
+	Token           string `json:"token"`
+	DeviceID        string `json:"device_id"`
+	DeviceName      string `json:"device_name"`
 }
 
 type Status struct {
-	Enabled    bool   `json:"enabled"`
-	ServerURL  string `json:"server_url"`
-	HasToken   bool   `json:"has_token"`
-	DeviceName string `json:"device_name"`
-	Connected  bool   `json:"connected"`
-	PlayStatus string `json:"play_status"` // idle, playing, paused, buffering
-	TrackID    string `json:"track_id,omitempty"`
-	Title      string `json:"title,omitempty"`
-	Artist     string `json:"artist,omitempty"`
-	Position   int    `json:"position"`
-	LastError  string `json:"last_error,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	ServerURL       string `json:"server_url"`
+	BackupServerURL string `json:"backup_server_url,omitempty"`
+	ActiveServerURL string `json:"active_server_url,omitempty"`
+	OnBackup        bool   `json:"on_backup"`
+	HasToken        bool   `json:"has_token"`
+	DeviceName      string `json:"device_name"`
+	Connected       bool   `json:"connected"`
+	PlayStatus      string `json:"play_status"` // idle, playing, paused, buffering
+	TrackID         string `json:"track_id,omitempty"`
+	Title           string `json:"title,omitempty"`
+	Artist          string `json:"artist,omitempty"`
+	Position        int    `json:"position"`
+	LastError       string `json:"last_error,omitempty"`
 }
 
 type catalogEntry struct {
@@ -63,37 +72,52 @@ type Client struct {
 	getNetMode func() string
 	onNotify   func(string)
 
-	mu         sync.Mutex
-	cfg        Config
-	ws         *websocket.Conn
-	wmu        sync.Mutex
-	connected  bool
-	playStatus string
-	trackID    string
-	title      string
-	artist     string
-	album      string
-	duration   int
-	streamPath string
-	basePos    int
-	playGen    uint64
-	lastErr    string
+	mu          sync.Mutex
+	cfg         Config
+	ws          *websocket.Conn
+	wmu         sync.Mutex
+	connected   bool
+	usingBackup bool
+	failbackNow bool
+	playStatus  string
+	trackID     string
+	title       string
+	artist      string
+	album       string
+	duration    int
+	streamPath  string
+	basePos     int
+	playGen     uint64
+	lastErr     string
 	catalog     map[string]catalogEntry
 	callCount   int
 	autoPlayRun bool
+
+	// Failover tuning (overridable in tests)
+	primaryFailThreshold int
+	primaryRetryInterval time.Duration
+	primaryProbeInterval time.Duration
+	backupRetryInterval  time.Duration
+	stopCh               chan struct{}
+	stopOnce             sync.Once
 
 	reconnectCh chan struct{}
 }
 
 func NewClient(ep *a2dp.Endpoint, pbap *phone.PBAPServer, getNetMode func() string, onNotify func(string)) *Client {
 	c := &Client{
-		ep:          ep,
-		pbap:        pbap,
-		getNetMode:  getNetMode,
-		onNotify:    onNotify,
-		playStatus:  "idle",
-		catalog:     map[string]catalogEntry{},
-		reconnectCh: make(chan struct{}, 1),
+		ep:                   ep,
+		pbap:                 pbap,
+		getNetMode:           getNetMode,
+		onNotify:             onNotify,
+		playStatus:           "idle",
+		catalog:              map[string]catalogEntry{},
+		reconnectCh:          make(chan struct{}, 1),
+		stopCh:               make(chan struct{}),
+		primaryFailThreshold: defaultPrimaryFailThreshold,
+		primaryRetryInterval: defaultPrimaryRetryInterval,
+		primaryProbeInterval: defaultPrimaryProbeInterval,
+		backupRetryInterval:  defaultBackupRetryInterval,
 		cfg: Config{
 			DeviceID:   "f50",
 			DeviceName: "F50-Audio",
@@ -110,6 +134,35 @@ func NewClient(ep *a2dp.Endpoint, pbap *phone.PBAPServer, getNetMode func() stri
 	c.loadCachedCalls()
 	go c.runLoop()
 	return c
+}
+
+func (c *Client) Close() {
+	c.stopOnce.Do(func() {
+		if c.stopCh != nil {
+			close(c.stopCh)
+		}
+		c.mu.Lock()
+		ws := c.ws
+		c.mu.Unlock()
+		if ws != nil {
+			_ = ws.Close()
+		}
+	})
+}
+
+func (c *Client) activeServerURLLocked() string {
+	if c.usingBackup && c.cfg.BackupServerURL != "" {
+		return c.cfg.BackupServerURL
+	}
+	return c.cfg.ServerURL
+}
+
+func (c *Client) activeConfig() Config {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cfg := c.cfg
+	cfg.ServerURL = c.activeServerURLLocked()
+	return cfg
 }
 
 type cachedCatalog struct {
@@ -189,6 +242,11 @@ func (c *Client) loadConfig() {
 	if json.Unmarshal(b, &cfg) != nil {
 		return
 	}
+	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	cfg.BackupServerURL = strings.TrimRight(strings.TrimSpace(cfg.BackupServerURL), "/")
+	if cfg.BackupServerURL == cfg.ServerURL {
+		cfg.BackupServerURL = ""
+	}
 	if cfg.DeviceID == "" {
 		cfg.DeviceID = "f50"
 	}
@@ -202,6 +260,7 @@ func (c *Client) loadConfig() {
 
 func (c *Client) SaveConfig(cfg Config) error {
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	cfg.BackupServerURL = strings.TrimRight(strings.TrimSpace(cfg.BackupServerURL), "/")
 	cfg.Token = strings.TrimSpace(cfg.Token)
 	if cfg.DeviceID == "" {
 		cfg.DeviceID = "f50"
@@ -209,10 +268,16 @@ func (c *Client) SaveConfig(cfg Config) error {
 	if cfg.DeviceName == "" {
 		cfg.DeviceName = "F50-Audio"
 	}
-	// Preserve existing token if UI left password box empty while keeping same server
+	// Preserve existing token and backup URL if UI left those fields empty while keeping the same primary server.
 	c.mu.Lock()
 	if cfg.Token == "" && c.cfg.Token != "" && cfg.ServerURL == c.cfg.ServerURL {
 		cfg.Token = c.cfg.Token
+	}
+	if cfg.BackupServerURL == "" && c.cfg.BackupServerURL != "" && cfg.ServerURL == c.cfg.ServerURL {
+		cfg.BackupServerURL = c.cfg.BackupServerURL
+	}
+	if cfg.BackupServerURL == cfg.ServerURL {
+		cfg.BackupServerURL = ""
 	}
 	c.mu.Unlock()
 
@@ -229,6 +294,8 @@ func (c *Client) SaveConfig(cfg Config) error {
 
 	c.mu.Lock()
 	c.cfg = cfg
+	c.usingBackup = false
+	c.failbackNow = false
 	ws := c.ws
 	c.mu.Unlock()
 	if ws != nil {
@@ -249,21 +316,24 @@ func (c *Client) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	pos := c.basePos
-	if c.playStatus == "playing" {
+	if c.playStatus == "playing" && c.ep != nil {
 		pos += c.ep.ElapsedSec()
 	}
 	return Status{
-		Enabled:    c.cfg.Enabled,
-		ServerURL:  c.cfg.ServerURL,
-		HasToken:   c.cfg.Token != "",
-		DeviceName: c.cfg.DeviceName,
-		Connected:  c.connected,
-		PlayStatus: c.playStatus,
-		TrackID:    c.trackID,
-		Title:      c.title,
-		Artist:     c.artist,
-		Position:   pos,
-		LastError:  c.lastErr,
+		Enabled:         c.cfg.Enabled,
+		ServerURL:       c.cfg.ServerURL,
+		BackupServerURL: c.cfg.BackupServerURL,
+		ActiveServerURL: c.activeServerURLLocked(),
+		OnBackup:        c.usingBackup && c.cfg.BackupServerURL != "",
+		HasToken:        c.cfg.Token != "",
+		DeviceName:      c.cfg.DeviceName,
+		Connected:       c.connected,
+		PlayStatus:      c.playStatus,
+		TrackID:         c.trackID,
+		Title:           c.title,
+		Artist:          c.artist,
+		Position:        pos,
+		LastError:       c.lastErr,
 	}
 }
 
@@ -281,7 +351,12 @@ func (c *Client) sendJSON(v any) error {
 }
 
 func (c *Client) pushState() {
-	epSt := c.ep.Status()
+	var epSt a2dp.Status
+	var load a2dp.StreamLoad
+	if c.ep != nil {
+		epSt = c.ep.Status()
+		load = c.ep.LoadState()
+	}
 	netMode := "cellular"
 	if c.getNetMode != nil {
 		netMode = c.getNetMode()
@@ -295,7 +370,7 @@ func (c *Client) pushState() {
 	duration := c.duration
 	basePos := c.basePos
 	pos := basePos
-	if status == "playing" {
+	if status == "playing" && c.ep != nil {
 		pos += c.ep.ElapsedSec()
 	}
 	c.mu.Unlock()
@@ -310,7 +385,6 @@ func (c *Client) pushState() {
 		}, pos)
 	}
 
-	load := c.ep.LoadState()
 	loadPct := load.Percent
 	if load.Active && loadPct < 0 && duration > 0 && load.Loaded > 0 {
 		// Seek streams (?start=N) omit Content-Length; estimate buffered % from 160 kbps Opus (~20 KB/s).
@@ -350,31 +424,80 @@ func (c *Client) pushState() {
 	})
 }
 
+func probeHQNodeHealth(serverURL, token string) error {
+	endpoint := strings.TrimRight(strings.TrimSpace(serverURL), "/") + "/healthz"
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	hc := &http.Client{Timeout: 8 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (c *Client) waitOrWake(d time.Duration) (stopped bool, woken bool) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-c.stopCh:
+		return true, false
+	case <-c.reconnectCh:
+		return false, true
+	case <-t.C:
+		return false, false
+	}
+}
+
 func (c *Client) runLoop() {
 	backoff := 2 * time.Second
+	primaryFails := 0
+	lastPrimaryProbe := time.Now()
 	for {
+		select {
+		case <-c.stopCh:
+			return
+		default:
+		}
+
 		c.mu.Lock()
 		cfg := c.cfg
+		onBackup := c.usingBackup && cfg.BackupServerURL != ""
+		activeURL := c.activeServerURLLocked()
+		c.failbackNow = false
 		c.mu.Unlock()
 
 		if !cfg.Enabled || cfg.ServerURL == "" {
 			c.mu.Lock()
 			c.connected = false
+			c.usingBackup = false
 			c.lastErr = ""
 			c.mu.Unlock()
-			select {
-			case <-c.reconnectCh:
-			case <-time.After(5 * time.Second):
+			primaryFails = 0
+			stopped, _ := c.waitOrWake(5 * time.Second)
+			if stopped {
+				return
 			}
 			continue
 		}
 
-		wsURL, err := buildWSURL(cfg)
+		activeCfg := cfg
+		activeCfg.ServerURL = activeURL
+		wsURL, err := buildWSURL(activeCfg)
 		if err != nil {
 			c.setError("invalid server URL: " + err.Error())
-			select {
-			case <-c.reconnectCh:
-			case <-time.After(10 * time.Second):
+			stopped, _ := c.waitOrWake(10 * time.Second)
+			if stopped {
+				return
 			}
 			continue
 		}
@@ -390,44 +513,148 @@ func (c *Client) runLoop() {
 		ws, _, err := dialer.Dial(wsURL, headers)
 		if err != nil {
 			c.setError(err.Error())
-			log.Printf("hqclient: connect to %s failed: %v", cfg.ServerURL, err)
-			select {
-			case <-c.reconnectCh:
-				backoff = 2 * time.Second
-			case <-time.After(backoff):
-				if backoff < 20*time.Second {
-					backoff += 3 * time.Second
+			if !onBackup && cfg.BackupServerURL != "" {
+				primaryFails++
+				log.Printf("hqclient: connect to primary %s failed (%d/%d): %v",
+					cfg.ServerURL, primaryFails, c.primaryFailThreshold, err)
+				if primaryFails >= c.primaryFailThreshold {
+					c.mu.Lock()
+					c.usingBackup = true
+					c.mu.Unlock()
+					primaryFails = 0
+					lastPrimaryProbe = time.Now()
+					log.Printf("hqclient: primary %s failed %d consecutive times; failing over to backup %s",
+						cfg.ServerURL, c.primaryFailThreshold, cfg.BackupServerURL)
+					if c.onNotify != nil {
+						c.onNotify("Primary unreachable — switched to backup: " + cfg.BackupServerURL)
+					}
+					continue
 				}
+				stopped, woken := c.waitOrWake(c.primaryRetryInterval)
+				if stopped {
+					return
+				}
+				if woken {
+					primaryFails = 0
+				}
+				continue
+			}
+
+			if onBackup {
+				log.Printf("hqclient: connect to backup %s failed: %v", activeURL, err)
+				if time.Since(lastPrimaryProbe) >= c.primaryProbeInterval {
+					lastPrimaryProbe = time.Now()
+					if pErr := probeHQNodeHealth(cfg.ServerURL, cfg.Token); pErr == nil {
+						log.Printf("hqclient: primary %s recovered; switching back from backup", cfg.ServerURL)
+						c.mu.Lock()
+						c.usingBackup = false
+						c.mu.Unlock()
+						primaryFails = 0
+						continue
+					}
+				}
+				stopped, woken := c.waitOrWake(c.backupRetryInterval)
+				if stopped {
+					return
+				}
+				if woken {
+					primaryFails = 0
+				}
+				continue
+			}
+
+			log.Printf("hqclient: connect to %s failed: %v", activeURL, err)
+			stopped, woken := c.waitOrWake(backoff)
+			if stopped {
+				return
+			}
+			if woken {
+				backoff = 2 * time.Second
+			} else if backoff < 20*time.Second {
+				backoff += 3 * time.Second
 			}
 			continue
 		}
 
 		backoff = 2 * time.Second
+		if !onBackup {
+			primaryFails = 0
+		} else {
+			lastPrimaryProbe = time.Now()
+		}
 		c.mu.Lock()
 		c.ws = ws
 		c.connected = true
 		c.lastErr = ""
 		c.mu.Unlock()
-		log.Printf("hqclient: connected to %s", cfg.ServerURL)
+		role := "primary"
+		if onBackup {
+			role = "backup"
+		}
+		log.Printf("hqclient: connected to %s (%s)", activeURL, role)
 		if c.onNotify != nil {
-			c.onNotify("Connected to HQNode: " + cfg.ServerURL)
+			c.onNotify(fmt.Sprintf("Connected to HQNode (%s): %s", role, activeURL))
 		}
 		go c.SyncCatalog()
 
+		var stopProbe chan struct{}
+		if onBackup {
+			stopProbe = make(chan struct{})
+			go c.probePrimaryLoop(stopProbe, ws, cfg.ServerURL, cfg.Token)
+		}
+
 		c.serveConn(ws)
+
+		if stopProbe != nil {
+			close(stopProbe)
+		}
 
 		c.mu.Lock()
 		if c.ws == ws {
 			c.ws = nil
 			c.connected = false
 		}
+		failbackNow := c.failbackNow
+		c.failbackNow = false
 		c.mu.Unlock()
 		_ = ws.Close()
-		log.Printf("hqclient: disconnected from %s; will reconnect", cfg.ServerURL)
+		if failbackNow {
+			log.Printf("hqclient: switching immediately back to primary %s", cfg.ServerURL)
+			primaryFails = 0
+			continue
+		}
+		log.Printf("hqclient: disconnected from %s (%s); will reconnect", activeURL, role)
 
+		stopped, _ := c.waitOrWake(backoff)
+		if stopped {
+			return
+		}
+	}
+}
+
+func (c *Client) probePrimaryLoop(stopProbe <-chan struct{}, ws *websocket.Conn, primaryURL, token string) {
+	ticker := time.NewTicker(c.primaryProbeInterval)
+	defer ticker.Stop()
+	for {
 		select {
-		case <-c.reconnectCh:
-		case <-time.After(backoff):
+		case <-c.stopCh:
+			return
+		case <-stopProbe:
+			return
+		case <-ticker.C:
+			if err := probeHQNodeHealth(primaryURL, token); err == nil {
+				log.Printf("hqclient: primary %s recovered during %s probe; failing back immediately",
+					primaryURL, c.primaryProbeInterval)
+				c.mu.Lock()
+				c.usingBackup = false
+				c.failbackNow = true
+				c.mu.Unlock()
+				_ = ws.Close()
+				return
+			} else {
+				log.Printf("hqclient: primary %s still down during %s probe: %v",
+					primaryURL, c.primaryProbeInterval, err)
+			}
 		}
 	}
 }
@@ -603,6 +830,7 @@ func (c *Client) startPlayback(trackID, title, artist, album string, duration in
 	c.playStatus = "playing"
 	c.lastErr = ""
 	cfg := c.cfg
+	cfg.ServerURL = c.activeServerURLLocked()
 	c.mu.Unlock()
 
 	fullURL := resolveStreamURL(cfg.ServerURL, streamPath, startSec)
@@ -741,6 +969,7 @@ func (c *Client) OnBluetoothConnected(mac string) {
 
 	c.mu.Lock()
 	cfg := c.cfg
+	cfg.ServerURL = c.activeServerURLLocked()
 	wsReady := c.connected && cfg.ServerURL != ""
 	playing := c.playStatus == "playing"
 	localTrackID := c.trackID
@@ -859,9 +1088,7 @@ func (c *Client) PausePlayback() {
 
 // GeminiWSInfo builds the HQNode /ws/gemini WebSocket URL and auth token.
 func (c *Client) GeminiWSInfo() (string, string, error) {
-	c.mu.Lock()
-	cfg := c.cfg
-	c.mu.Unlock()
+	cfg := c.activeConfig()
 	if cfg.ServerURL == "" {
 		return "", "", fmt.Errorf("HQNode server URL not configured")
 	}
@@ -906,9 +1133,7 @@ func (c *Client) SyncCatalogMode(mode string) {
 }
 
 func (c *Client) syncCatalogOnce(mode string) bool {
-	c.mu.Lock()
-	cfg := c.cfg
-	c.mu.Unlock()
+	cfg := c.activeConfig()
 	if cfg.ServerURL == "" {
 		return true
 	}
@@ -1217,6 +1442,7 @@ func buildStableCatalogFull(
 func (c *Client) HandleDial(number string) bool {
 	c.mu.Lock()
 	cfg := c.cfg
+	cfg.ServerURL = c.activeServerURLLocked()
 	entry, isCatalog := c.catalog[number]
 	callCount := c.callCount
 	c.mu.Unlock()

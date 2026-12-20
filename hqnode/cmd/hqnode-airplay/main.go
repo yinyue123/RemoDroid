@@ -40,36 +40,62 @@ func envInt(key string, def int) int {
 	return def
 }
 
-type AirPlayClient struct {
-	serverURL  string
-	token      string
-	deviceID   string
-	deviceName string
-	airplayIP  string
-	localIP    string
-	latencyMS  int
-	ffmpegBin  string
+const (
+	defaultPrimaryFailThreshold = 5
+	defaultPrimaryRetryInterval = 10 * time.Second
+	defaultPrimaryProbeInterval = 2 * time.Minute
+	defaultBackupRetryInterval  = 10 * time.Second
+)
 
-	mu         sync.Mutex
-	ws         *websocket.Conn
-	wmu        sync.Mutex
-	status     string // idle, playing, paused
-	trackID    string
-	title      string
-	artist     string
-	album      string
-	duration   int
-	streamPath string
-	basePos    int
-	startedAt  time.Time
-	volume     int
-	playGen    uint64
-	playCancel context.CancelFunc
-	activeSess *raop.Session
+type AirPlayClient struct {
+	serverURL       string
+	backupServerURL string
+	token           string
+	deviceID        string
+	deviceName      string
+	airplayIP       string
+	localIP         string
+	latencyMS       int
+	ffmpegBin       string
+
+	// Failover tuning (overridable in tests)
+	primaryFailThreshold int
+	primaryRetryInterval time.Duration
+	primaryProbeInterval time.Duration
+	backupRetryInterval  time.Duration
+
+	mu          sync.Mutex
+	ws          *websocket.Conn
+	wmu         sync.Mutex
+	usingBackup bool
+	failbackNow bool
+	status      string // idle, playing, paused
+	trackID     string
+	title       string
+	artist      string
+	album       string
+	duration    int
+	streamPath  string
+	basePos     int
+	startedAt   time.Time
+	volume      int
+	playGen     uint64
+	playCancel  context.CancelFunc
+	activeSess  *raop.Session
+}
+
+func (c *AirPlayClient) activeServerURL() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.usingBackup && c.backupServerURL != "" {
+		return c.backupServerURL
+	}
+	return c.serverURL
 }
 
 func main() {
-	serverURL := flag.String("server", envOr("HQNODE_URL", "https://music.11100.top"), "HQNode server URL")
+	serverURL := flag.String("server", envOr("HQNODE_URL", "https://music.11100.top"), "Primary HQNode server URL")
+	backupServerURL := flag.String("backup-server", envOr("HQNODE_BACKUP_URL", ""), "Optional backup HQNode server URL (e.g. https://music2.11100.top)")
 	token := flag.String("token", envOr("HQNODE_TOKEN", ""), "HQNode auth token")
 	deviceID := flag.String("id", envOr("AIRPLAY_ID", "homepod"), "Device ID registered on HQNode")
 	deviceName := flag.String("name", envOr("AIRPLAY_NAME", "Main Bedroom"), "Display name in HQNode target selector")
@@ -114,24 +140,34 @@ func main() {
 		return
 	}
 
+	primary := strings.TrimRight(strings.TrimSpace(*serverURL), "/")
+	backup := strings.TrimRight(strings.TrimSpace(*backupServerURL), "/")
+	if backup == primary {
+		backup = ""
+	}
 	cli := &AirPlayClient{
-		serverURL:  strings.TrimRight(strings.TrimSpace(*serverURL), "/"),
-		token:      strings.TrimSpace(*token),
-		deviceID:   strings.TrimSpace(*deviceID),
-		deviceName: strings.TrimSpace(*deviceName),
-		airplayIP:  strings.TrimSpace(*airplayAddr),
-		localIP:    localIP,
-		latencyMS:  *latencyMS,
-		ffmpegBin:  *ffmpegBin,
-		status:     "idle",
-		volume:     *volume,
+		serverURL:            primary,
+		backupServerURL:      backup,
+		token:                strings.TrimSpace(*token),
+		deviceID:             strings.TrimSpace(*deviceID),
+		deviceName:           strings.TrimSpace(*deviceName),
+		airplayIP:            strings.TrimSpace(*airplayAddr),
+		localIP:              localIP,
+		latencyMS:            *latencyMS,
+		ffmpegBin:            *ffmpegBin,
+		primaryFailThreshold: defaultPrimaryFailThreshold,
+		primaryRetryInterval: defaultPrimaryRetryInterval,
+		primaryProbeInterval: defaultPrimaryProbeInterval,
+		backupRetryInterval:  defaultBackupRetryInterval,
+		status:               "idle",
+		volume:               *volume,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("hqnode-airplay starting (id=%s name=%q airplay=%s server=%s latency=%dms)",
-		cli.deviceID, cli.deviceName, cli.airplayIP, cli.serverURL, cli.latencyMS)
+	log.Printf("hqnode-airplay starting (id=%s name=%q airplay=%s server=%s backup=%s latency=%dms)",
+		cli.deviceID, cli.deviceName, cli.airplayIP, cli.serverURL, cli.backupServerURL, cli.latencyMS)
 	cli.runLoop(ctx)
 	cli.stopPlayback("idle")
 	log.Printf("hqnode-airplay exited")
@@ -161,8 +197,8 @@ func resolveIfaceIPv4(name string) (string, error) {
 	return "", fmt.Errorf("no IPv4 address on interface %s", name)
 }
 
-func (c *AirPlayClient) buildWSURL() (string, error) {
-	u, err := url.Parse(c.serverURL)
+func (c *AirPlayClient) buildWSURL(baseURL string) (string, error) {
+	u, err := url.Parse(baseURL)
 	if err != nil {
 		return "", err
 	}
@@ -186,7 +222,7 @@ func (c *AirPlayClient) buildWSURL() (string, error) {
 func (c *AirPlayClient) resolveStreamURL(streamPath string, startSec int) string {
 	base := streamPath
 	if !strings.HasPrefix(streamPath, "http://") && !strings.HasPrefix(streamPath, "https://") {
-		base = strings.TrimRight(c.serverURL, "/") + "/" + strings.TrimLeft(streamPath, "/")
+		base = strings.TrimRight(c.activeServerURL(), "/") + "/" + strings.TrimLeft(streamPath, "/")
 	}
 	if startSec > 0 {
 		sep := "?"
@@ -234,15 +270,62 @@ func (c *AirPlayClient) pushState() {
 	})
 }
 
+func probeServerHealth(ctx context.Context, serverURL, token string) error {
+	endpoint := strings.TrimRight(strings.TrimSpace(serverURL), "/") + "/healthz"
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 func (c *AirPlayClient) runLoop(ctx context.Context) {
+	if c.primaryFailThreshold <= 0 {
+		c.primaryFailThreshold = defaultPrimaryFailThreshold
+	}
+	if c.primaryRetryInterval <= 0 {
+		c.primaryRetryInterval = defaultPrimaryRetryInterval
+	}
+	if c.primaryProbeInterval <= 0 {
+		c.primaryProbeInterval = defaultPrimaryProbeInterval
+	}
+	if c.backupRetryInterval <= 0 {
+		c.backupRetryInterval = defaultBackupRetryInterval
+	}
+
 	backoff := 2 * time.Second
+	primaryFails := 0
+	lastPrimaryProbe := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		wsURL, err := c.buildWSURL()
+
+		c.mu.Lock()
+		onBackup := c.usingBackup && c.backupServerURL != ""
+		c.failbackNow = false
+		c.mu.Unlock()
+		activeURL := c.serverURL
+		if onBackup {
+			activeURL = c.backupServerURL
+		}
+
+		wsURL, err := c.buildWSURL(activeURL)
 		if err != nil {
-			log.Printf("hqnode-airplay: invalid server URL: %v", err)
+			log.Printf("hqnode-airplay: invalid server URL %q: %v", activeURL, err)
 			return
 		}
 		hdrs := http.Header{}
@@ -252,7 +335,50 @@ func (c *AirPlayClient) runLoop(ctx context.Context) {
 		dialer := websocket.Dialer{HandshakeTimeout: 12 * time.Second}
 		ws, _, err := dialer.DialContext(ctx, wsURL, hdrs)
 		if err != nil {
-			log.Printf("hqnode-airplay: connect to %s failed: %v", c.serverURL, err)
+			if !onBackup && c.backupServerURL != "" {
+				primaryFails++
+				log.Printf("hqnode-airplay: connect to primary %s failed (%d/%d): %v",
+					c.serverURL, primaryFails, c.primaryFailThreshold, err)
+				if primaryFails >= c.primaryFailThreshold {
+					c.mu.Lock()
+					c.usingBackup = true
+					c.mu.Unlock()
+					primaryFails = 0
+					lastPrimaryProbe = time.Now()
+					log.Printf("hqnode-airplay: primary %s failed %d consecutive times; failing over to backup %s",
+						c.serverURL, c.primaryFailThreshold, c.backupServerURL)
+					continue
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(c.primaryRetryInterval):
+				}
+				continue
+			}
+
+			if onBackup {
+				log.Printf("hqnode-airplay: connect to backup %s failed: %v", activeURL, err)
+				if time.Since(lastPrimaryProbe) >= c.primaryProbeInterval {
+					lastPrimaryProbe = time.Now()
+					if pErr := probeServerHealth(ctx, c.serverURL, c.token); pErr == nil {
+						log.Printf("hqnode-airplay: primary %s recovered; switching back from backup", c.serverURL)
+						c.mu.Lock()
+						c.usingBackup = false
+						c.mu.Unlock()
+						primaryFails = 0
+						continue
+					}
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(c.backupRetryInterval):
+				}
+				continue
+			}
+
+			log.Printf("hqnode-airplay: connect to %s failed: %v", activeURL, err)
 			select {
 			case <-ctx.Done():
 				return
@@ -265,25 +391,78 @@ func (c *AirPlayClient) runLoop(ctx context.Context) {
 		}
 
 		backoff = 2 * time.Second
+		if !onBackup {
+			primaryFails = 0
+		} else {
+			lastPrimaryProbe = time.Now()
+		}
 		c.mu.Lock()
 		c.ws = ws
 		c.mu.Unlock()
-		log.Printf("hqnode-airplay: connected to %s as %q (%s)", c.serverURL, c.deviceName, c.deviceID)
+		role := "primary"
+		if onBackup {
+			role = "backup"
+		}
+		log.Printf("hqnode-airplay: connected to %s (%s) as %q (%s)", activeURL, role, c.deviceName, c.deviceID)
+
+		var stopProbe chan struct{}
+		if onBackup {
+			stopProbe = make(chan struct{})
+			go c.probePrimaryLoop(ctx, stopProbe, ws)
+		}
 
 		c.serveConn(ctx, ws)
+
+		if stopProbe != nil {
+			close(stopProbe)
+		}
 
 		c.mu.Lock()
 		if c.ws == ws {
 			c.ws = nil
 		}
+		failbackNow := c.failbackNow
+		c.failbackNow = false
 		c.mu.Unlock()
 		_ = ws.Close()
-		log.Printf("hqnode-airplay: disconnected; reconnecting in %s", backoff)
+		if failbackNow {
+			log.Printf("hqnode-airplay: switching immediately back to primary %s", c.serverURL)
+			primaryFails = 0
+			continue
+		}
+		log.Printf("hqnode-airplay: disconnected from %s (%s); reconnecting in %s", activeURL, role, backoff)
 
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
+		}
+	}
+}
+
+func (c *AirPlayClient) probePrimaryLoop(ctx context.Context, stopProbe <-chan struct{}, ws *websocket.Conn) {
+	ticker := time.NewTicker(c.primaryProbeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stopProbe:
+			return
+		case <-ticker.C:
+			if err := probeServerHealth(ctx, c.serverURL, c.token); err == nil {
+				log.Printf("hqnode-airplay: primary %s recovered during %s probe; failing back immediately",
+					c.serverURL, c.primaryProbeInterval)
+				c.mu.Lock()
+				c.usingBackup = false
+				c.failbackNow = true
+				c.mu.Unlock()
+				_ = ws.Close()
+				return
+			} else {
+				log.Printf("hqnode-airplay: primary %s still down during %s probe: %v",
+					c.serverURL, c.primaryProbeInterval, err)
+			}
 		}
 	}
 }

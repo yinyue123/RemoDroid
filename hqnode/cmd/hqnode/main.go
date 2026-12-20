@@ -60,8 +60,10 @@ func main() {
 	cacheMB := flag.Int("cache-mb", envInt("HQNODE_CACHE_MB", 2048), "Max audio cache size in MB")
 	token := flag.String("token", envOr("HQNODE_TOKEN", ""), "Optional shared access token")
 	dnsServers := flag.String("dns", envOr("HQNODE_DNS", netcfg.DefaultDNS), "Comma-separated custom DNS servers (bypassing system DNS)")
-	outboundIface := flag.String("iface", envOr("HQNODE_IFACE", ""), "Optional outbound network interface name (e.g. eth0, wg0)")
+	outboundIface := flag.String("iface", envOr("HQNODE_IFACE", ""), "Optional outbound network interface name (e.g. tun-nl-music)")
 	dnsIface := flag.String("dns-iface", envOr("HQNODE_DNS_IFACE", ""), "Optional DNS resolution interface name (defaults to -iface)")
+	backupOutboundIface := flag.String("backup-iface", envOr("HQNODE_BACKUP_IFACE", ""), "Optional backup outbound interface name (e.g. tun-jp2-rp)")
+	backupDNSIface := flag.String("backup-dns-iface", envOr("HQNODE_BACKUP_DNS_IFACE", ""), "Optional backup DNS interface name (defaults to -backup-iface)")
 	flag.Parse()
 
 	configDir := filepath.Join(*dataDir, "config")
@@ -70,9 +72,11 @@ func main() {
 	_ = os.MkdirAll(cacheDir, 0755)
 
 	netMgr, err := netcfg.New(netcfg.Config{
-		DNS:           *dnsServers,
-		OutboundIface: *outboundIface,
-		DNSIface:      *dnsIface,
+		DNS:                 *dnsServers,
+		OutboundIface:       *outboundIface,
+		DNSIface:            *dnsIface,
+		BackupOutboundIface: *backupOutboundIface,
+		BackupDNSIface:      *backupDNSIface,
 	})
 	if err != nil {
 		log.Fatalf("hqnode: init netcfg failed: %v", err)
@@ -171,7 +175,10 @@ func main() {
 
 	// Health check (unauthenticated)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"ok": true})
+		writeJSON(w, 200, map[string]any{
+			"ok":  true,
+			"net": netMgr.Status(),
+		})
 	})
 
 	// WebSocket for Web UI state sync

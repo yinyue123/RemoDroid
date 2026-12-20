@@ -14,23 +14,59 @@ import (
 	"time"
 )
 
-const DefaultDNS = "1.1.1.1:53,8.8.8.8:53"
+const (
+	DefaultDNS                 = "1.1.1.1:53,8.8.8.8:53"
+	DefaultFailThreshold       = 5
+	DefaultRetryInterval       = 10 * time.Second
+	DefaultPrimaryProbePeriod  = 2 * time.Minute
+	DefaultHealthCheckInterval = 15 * time.Second
+)
 
 type Config struct {
-	DNS           string // comma-separated DNS servers, e.g. "1.1.1.1:53,8.8.8.8:53"
-	OutboundIface string // optional interface name for outbound traffic, e.g. "eth0" or "wg0"
-	DNSIface      string // optional interface name for DNS queries (defaults to OutboundIface)
+	DNS                 string // comma-separated DNS servers, e.g. "1.1.1.1:53,8.8.8.8:53"
+	OutboundIface       string // optional primary interface name for outbound traffic, e.g. "tun-nl-music"
+	DNSIface            string // optional primary interface name for DNS queries (defaults to OutboundIface)
+	BackupOutboundIface string // optional backup interface name for outbound failover, e.g. "tun-jp2-rp"
+	BackupDNSIface      string // optional backup interface name for DNS failover (defaults to BackupOutboundIface)
+
+	// Optional failover tuning (defaults: 5 consecutive failures, 10s apart; 2m recovery probe).
+	FailThreshold       int
+	RetryInterval       time.Duration
+	PrimaryProbePeriod  time.Duration
+	HealthCheckInterval time.Duration
+	ProbeFunc           func(ctx context.Context, outIface, dnsIface string) error
+}
+
+type FailoverStatus struct {
+	PrimaryOutbound string `json:"primary_outbound,omitempty"`
+	BackupOutbound  string `json:"backup_outbound,omitempty"`
+	ActiveOutbound  string `json:"active_outbound,omitempty"`
+	OnBackup        bool   `json:"on_backup"`
 }
 
 type Manager struct {
-	dnsServers    []string
-	outboundIface string
-	dnsIface      string
-	resolver      *net.Resolver
-	proxyURL      string
-	proxyLn       net.Listener
-	proxySrv      *http.Server
-	dnsIdx        atomic.Uint32
+	dnsServers          []string
+	outboundIface       string
+	dnsIface            string
+	backupOutboundIface string
+	backupDNSIface      string
+	failThreshold       int
+	retryInterval       time.Duration
+	primaryProbePeriod  time.Duration
+	healthCheckInterval time.Duration
+	probeFunc           func(ctx context.Context, outIface, dnsIface string) error
+
+	resolver     *net.Resolver
+	proxyURL     string
+	proxyLn      net.Listener
+	proxySrv     *http.Server
+	proxyTr      *http.Transport
+	defaultTr    *http.Transport
+	dnsIdx       atomic.Uint32
+	usingBackup  atomic.Bool
+	failSignalCh chan struct{}
+	closeOnce    sync.Once
+	closeCh      chan struct{}
 
 	mu sync.Mutex
 }
@@ -63,11 +99,49 @@ func New(cfg Config) (*Manager, error) {
 	if dnsIface == "" {
 		dnsIface = outIface
 	}
+	backupOut := strings.TrimSpace(cfg.BackupOutboundIface)
+	backupDNS := strings.TrimSpace(cfg.BackupDNSIface)
+	if backupDNS == "" {
+		backupDNS = backupOut
+	}
+	if backupOut == outIface {
+		backupOut = ""
+		backupDNS = ""
+	}
+	failThreshold := cfg.FailThreshold
+	if failThreshold <= 0 {
+		failThreshold = DefaultFailThreshold
+	}
+	retryInterval := cfg.RetryInterval
+	if retryInterval <= 0 {
+		retryInterval = DefaultRetryInterval
+	}
+	probePeriod := cfg.PrimaryProbePeriod
+	if probePeriod <= 0 {
+		probePeriod = DefaultPrimaryProbePeriod
+	}
+	healthInterval := cfg.HealthCheckInterval
+	if healthInterval <= 0 {
+		healthInterval = DefaultHealthCheckInterval
+	}
 
 	m := &Manager{
-		dnsServers:    servers,
-		outboundIface: outIface,
-		dnsIface:      dnsIface,
+		dnsServers:          servers,
+		outboundIface:       outIface,
+		dnsIface:            dnsIface,
+		backupOutboundIface: backupOut,
+		backupDNSIface:      backupDNS,
+		failThreshold:       failThreshold,
+		retryInterval:       retryInterval,
+		primaryProbePeriod:  probePeriod,
+		healthCheckInterval: healthInterval,
+		failSignalCh:        make(chan struct{}, 1),
+		closeCh:             make(chan struct{}),
+	}
+	if cfg.ProbeFunc != nil {
+		m.probeFunc = cfg.ProbeFunc
+	} else {
+		m.probeFunc = m.defaultProbe
 	}
 
 	m.resolver = &net.Resolver{
@@ -82,6 +156,7 @@ func New(cfg Config) (*Manager, error) {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr := base.Clone()
 		tr.DialContext = m.DialContext
+		m.defaultTr = tr
 		http.DefaultTransport = tr
 	}
 
@@ -89,9 +164,152 @@ func New(cfg Config) (*Manager, error) {
 		return nil, err
 	}
 
-	log.Printf("netcfg: custom DNS=%v outbound_iface=%q dns_iface=%q local_proxy=%s",
-		m.dnsServers, m.outboundIface, m.dnsIface, m.proxyURL)
+	if m.backupOutboundIface != "" {
+		go m.failoverLoop()
+		log.Printf("netcfg: custom DNS=%v outbound_iface=%q dns_iface=%q backup_iface=%q backup_dns_iface=%q local_proxy=%s",
+			m.dnsServers, m.outboundIface, m.dnsIface, m.backupOutboundIface, m.backupDNSIface, m.proxyURL)
+	} else {
+		log.Printf("netcfg: custom DNS=%v outbound_iface=%q dns_iface=%q local_proxy=%s",
+			m.dnsServers, m.outboundIface, m.dnsIface, m.proxyURL)
+	}
 	return m, nil
+}
+
+func (m *Manager) Status() FailoverStatus {
+	out, _ := m.activeIfaces()
+	return FailoverStatus{
+		PrimaryOutbound: m.outboundIface,
+		BackupOutbound:  m.backupOutboundIface,
+		ActiveOutbound:  out,
+		OnBackup:        m.usingBackup.Load(),
+	}
+}
+
+func (m *Manager) activeIfaces() (outIface, dnsIface string) {
+	if m.backupOutboundIface != "" && m.usingBackup.Load() {
+		return m.backupOutboundIface, m.backupDNSIface
+	}
+	return m.outboundIface, m.dnsIface
+}
+
+func (m *Manager) notifyPrimaryError() {
+	if m.backupOutboundIface == "" || m.usingBackup.Load() {
+		return
+	}
+	select {
+	case m.failSignalCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) closeIdleConns() {
+	if m.proxyTr != nil {
+		m.proxyTr.CloseIdleConnections()
+	}
+	if m.defaultTr != nil {
+		m.defaultTr.CloseIdleConnections()
+	}
+}
+
+func (m *Manager) defaultProbe(ctx context.Context, outIface, dnsIface string) error {
+	var lastErr error
+	// Verify real internet reachability through the target tunnel interface via HTTPS port on public DNS resolvers.
+	for _, srv := range m.dnsServers {
+		host, _, err := net.SplitHostPort(srv)
+		if err != nil {
+			continue
+		}
+		isV6 := strings.Contains(host, ":")
+		d := &net.Dialer{
+			Timeout:   6 * time.Second,
+			LocalAddr: ifaceLocalAddr(outIface, "tcp", isV6),
+			Control:   bindControl(outIface),
+		}
+		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, "443"))
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no probe targets")
+	}
+	return lastErr
+}
+
+func (m *Manager) failoverLoop() {
+	for {
+		if !m.usingBackup.Load() {
+			// Steady state on primary: wait for periodic check or immediate error signal.
+			timer := time.NewTimer(m.healthCheckInterval)
+			select {
+			case <-m.closeCh:
+				timer.Stop()
+				return
+			case <-m.failSignalCh:
+				timer.Stop()
+			case <-timer.C:
+			}
+
+			if err := m.runProbe(m.outboundIface, m.dnsIface); err == nil {
+				continue
+			} else {
+				log.Printf("netcfg: primary iface %q probe failed (1/%d): %v", m.outboundIface, m.failThreshold, err)
+			}
+
+			fails := 1
+			for fails < m.failThreshold {
+				t := time.NewTimer(m.retryInterval)
+				select {
+				case <-m.closeCh:
+					t.Stop()
+					return
+				case <-t.C:
+				}
+				if err := m.runProbe(m.outboundIface, m.dnsIface); err == nil {
+					log.Printf("netcfg: primary iface %q probe succeeded on retry; staying on primary", m.outboundIface)
+					fails = 0
+					break
+				} else {
+					fails++
+					log.Printf("netcfg: primary iface %q probe failed (%d/%d): %v", m.outboundIface, fails, m.failThreshold, err)
+				}
+			}
+
+			if fails >= m.failThreshold {
+				m.usingBackup.Store(true)
+				m.closeIdleConns()
+				log.Printf("netcfg: primary iface %q failed %d consecutive times; failing over to backup %q",
+					m.outboundIface, m.failThreshold, m.backupOutboundIface)
+			}
+			continue
+		}
+
+		// On backup: probe primary every PrimaryProbePeriod (2 minutes) and fail back immediately once healthy.
+		t := time.NewTimer(m.primaryProbePeriod)
+		select {
+		case <-m.closeCh:
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		if err := m.runProbe(m.outboundIface, m.dnsIface); err == nil {
+			m.usingBackup.Store(false)
+			m.closeIdleConns()
+			log.Printf("netcfg: primary iface %q recovered; switching back from backup %q",
+				m.outboundIface, m.backupOutboundIface)
+		} else {
+			log.Printf("netcfg: primary iface %q still unreachable during %s probe: %v",
+				m.outboundIface, m.primaryProbePeriod, err)
+		}
+	}
+}
+
+func (m *Manager) runProbe(outIface, dnsIface string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return m.probeFunc(ctx, outIface, dnsIface)
 }
 
 func (m *Manager) Resolver() *net.Resolver {
@@ -103,6 +321,11 @@ func (m *Manager) ProxyURL() string {
 }
 
 func (m *Manager) Close() error {
+	m.closeOnce.Do(func() {
+		if m.closeCh != nil {
+			close(m.closeCh)
+		}
+	})
 	if m.proxySrv != nil {
 		return m.proxySrv.Close()
 	}
@@ -191,6 +414,7 @@ func (m *Manager) dialDNS(ctx context.Context, network string) (net.Conn, error)
 	if network == "" {
 		network = "udp"
 	}
+	_, dnsIface := m.activeIfaces()
 	n := len(m.dnsServers)
 	start := int(m.dnsIdx.Add(1)-1) % n
 	var lastErr error
@@ -200,8 +424,8 @@ func (m *Manager) dialDNS(ctx context.Context, network string) (net.Conn, error)
 		isV6 := strings.Contains(host, ":")
 		d := &net.Dialer{
 			Timeout:   4 * time.Second,
-			LocalAddr: ifaceLocalAddr(m.dnsIface, network, isV6),
-			Control:   bindControl(m.dnsIface),
+			LocalAddr: ifaceLocalAddr(dnsIface, network, isV6),
+			Control:   bindControl(dnsIface),
 		}
 		conn, err := d.DialContext(ctx, network, srv)
 		if err == nil {
@@ -209,6 +433,7 @@ func (m *Manager) dialDNS(ctx context.Context, network string) (net.Conn, error)
 		}
 		lastErr = err
 	}
+	m.notifyPrimaryError()
 	return nil, fmt.Errorf("custom DNS dial failed (%v): %w", m.dnsServers, lastErr)
 }
 
@@ -256,14 +481,15 @@ func (m *Manager) DialContext(ctx context.Context, network, addr string) (net.Co
 	if err != nil {
 		return nil, err
 	}
+	outIface, _ := m.activeIfaces()
 	var lastErr error
 	for _, ip := range ips {
 		isV6 := ip.To4() == nil
 		d := &net.Dialer{
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
-			LocalAddr: ifaceLocalAddr(m.outboundIface, network, isV6),
-			Control:   bindControl(m.outboundIface),
+			LocalAddr: ifaceLocalAddr(outIface, network, isV6),
+			Control:   bindControl(outIface),
 		}
 		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
@@ -276,6 +502,8 @@ func (m *Manager) DialContext(ctx context.Context, network, addr string) (net.Co
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no IP addresses found")
+	} else if ctx.Err() == nil {
+		m.notifyPrimaryError()
 	}
 	return nil, lastErr
 }
@@ -296,6 +524,7 @@ func (m *Manager) startProxy() error {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+	m.proxyTr = tr
 
 	m.proxySrv = &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

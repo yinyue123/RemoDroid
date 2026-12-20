@@ -2,13 +2,17 @@ package netcfg
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParseDNSServers(t *testing.T) {
@@ -98,5 +102,70 @@ func TestProxyHTTPAndConnect(t *testing.T) {
 	}
 	if !strings.Contains(joined, "HTTPS_PROXY="+mgr.ProxyURL()) {
 		t.Fatalf("new HTTPS_PROXY missing")
+	}
+}
+
+func TestOutboundFailoverAndRecovery(t *testing.T) {
+	var primaryHealthy atomic.Bool
+	primaryHealthy.Store(true)
+	var failProbes atomic.Int32
+
+	mgr, err := New(Config{
+		DNS:                 "1.1.1.1:53",
+		OutboundIface:       "tun-nl-music",
+		BackupOutboundIface: "tun-jp2-rp",
+		FailThreshold:       5,
+		RetryInterval:       15 * time.Millisecond,
+		PrimaryProbePeriod:  40 * time.Millisecond,
+		HealthCheckInterval: 15 * time.Millisecond,
+		ProbeFunc: func(ctx context.Context, outIface, dnsIface string) error {
+			if outIface != "tun-nl-music" {
+				t.Errorf("unexpected probed iface %q", outIface)
+			}
+			if primaryHealthy.Load() {
+				return nil
+			}
+			failProbes.Add(1)
+			return errors.New("primary unreachable")
+		},
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer mgr.Close()
+
+	if st := mgr.Status(); st.OnBackup || st.ActiveOutbound != "tun-nl-music" {
+		t.Fatalf("expected primary active initially, got %+v", st)
+	}
+
+	// Simulate primary outage -> should fail over after 5 consecutive failures.
+	primaryHealthy.Store(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mgr.Status().OnBackup {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st := mgr.Status()
+	if !st.OnBackup || st.ActiveOutbound != "tun-jp2-rp" {
+		t.Fatalf("expected failover to tun-jp2-rp, got %+v (probes=%d)", st, failProbes.Load())
+	}
+	if failProbes.Load() < 5 {
+		t.Fatalf("expected at least 5 consecutive failed probes before failover, got %d", failProbes.Load())
+	}
+
+	// Simulate primary recovery -> should switch back on the recovery probe.
+	primaryHealthy.Store(true)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !mgr.Status().OnBackup {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st = mgr.Status()
+	if st.OnBackup || st.ActiveOutbound != "tun-nl-music" {
+		t.Fatalf("expected failback to tun-nl-music, got %+v", st)
 	}
 }

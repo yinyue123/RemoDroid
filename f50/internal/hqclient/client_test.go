@@ -2,8 +2,14 @@ package hqclient
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestBuildStableCatalogOrderIndependent(t *testing.T) {
@@ -96,5 +102,191 @@ func TestIsA2DPUnavailableErr(t *testing.T) {
 	}
 	if isA2DPUnavailableErr(errors.New("stream HTTP 502")) {
 		t.Fatal("HTTP error should still be treated as track error")
+	}
+}
+
+func TestFailoverAfterFiveFailuresAndImmediateFailback(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	var primaryUp atomic.Bool
+	var primaryAttempts atomic.Int32
+	var primaryConnected atomic.Bool
+	var backupConnected atomic.Bool
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			if !primaryUp.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		if r.URL.Path == "/ws/device" {
+			primaryAttempts.Add(1)
+			if !primaryUp.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			primaryConnected.Store(true)
+			defer func() {
+				primaryConnected.Store(false)
+				_ = ws.Close()
+			}()
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer primarySrv.Close()
+
+	backupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws/device" {
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			backupConnected.Store(true)
+			defer func() {
+				backupConnected.Store(false)
+				_ = ws.Close()
+			}()
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backupSrv.Close()
+
+	c := &Client{
+		playStatus:           "idle",
+		catalog:              map[string]catalogEntry{},
+		reconnectCh:          make(chan struct{}, 1),
+		stopCh:               make(chan struct{}),
+		primaryFailThreshold: 5,
+		primaryRetryInterval: 15 * time.Millisecond,
+		primaryProbeInterval: 50 * time.Millisecond,
+		backupRetryInterval:  15 * time.Millisecond,
+		cfg: Config{
+			Enabled:         true,
+			ServerURL:       primarySrv.URL,
+			BackupServerURL: backupSrv.URL,
+			DeviceID:        "f50",
+			DeviceName:      "F50-Audio",
+		},
+	}
+	go c.runLoop()
+	defer c.Close()
+
+	// Wait for 5 failed attempts against primary -> failover to backup.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := c.Status()
+		if st.Connected && st.OnBackup && backupConnected.Load() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st := c.Status()
+	if !st.Connected || !st.OnBackup || st.ActiveServerURL != backupSrv.URL {
+		t.Fatalf("expected failover to backup %s, got %+v", backupSrv.URL, st)
+	}
+	if got := primaryAttempts.Load(); got != 5 {
+		t.Fatalf("expected exactly 5 primary attempts before failover, got %d", got)
+	}
+
+	// Bring primary back online -> recovery probe should immediately fail back to primary.
+	primaryUp.Store(true)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st = c.Status()
+		if st.Connected && !st.OnBackup && primaryConnected.Load() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st = c.Status()
+	if !st.Connected || st.OnBackup || st.ActiveServerURL != primarySrv.URL {
+		t.Fatalf("expected immediate failback to primary %s, got %+v", primarySrv.URL, st)
+	}
+}
+
+func TestTransientPrimaryFailuresDoNotFailover(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	var primaryAttempts atomic.Int32
+	var backupHits atomic.Int32
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws/device" {
+			n := primaryAttempts.Add(1)
+			if n <= 3 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer primarySrv.Close()
+
+	backupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backupHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backupSrv.Close()
+
+	c := &Client{
+		playStatus:           "idle",
+		catalog:              map[string]catalogEntry{},
+		reconnectCh:          make(chan struct{}, 1),
+		stopCh:               make(chan struct{}),
+		primaryFailThreshold: 5,
+		primaryRetryInterval: 10 * time.Millisecond,
+		primaryProbeInterval: 50 * time.Millisecond,
+		backupRetryInterval:  10 * time.Millisecond,
+		cfg: Config{
+			Enabled:         true,
+			ServerURL:       primarySrv.URL,
+			BackupServerURL: backupSrv.URL,
+			DeviceID:        "f50",
+			DeviceName:      "F50-Audio",
+		},
+	}
+	go c.runLoop()
+	defer c.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.Status().Connected {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st := c.Status()
+	if !st.Connected || st.OnBackup {
+		t.Fatalf("expected connection on primary after 3 transient failures, got %+v", st)
+	}
+	if backupHits.Load() != 0 {
+		t.Fatalf("backup should not have been touched during transient failure, got %d hits", backupHits.Load())
 	}
 }
