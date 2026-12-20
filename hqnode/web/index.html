@@ -278,6 +278,47 @@
     0%, 100% { opacity: 0.3; transform: scale(0.85); }
     50% { opacity: 1; transform: scale(1.15); }
   }
+  .qual-btn {
+    display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+    font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+    padding: 2px 7px; border-radius: 999px; cursor: pointer;
+    background: rgba(255,255,255,0.06); color: var(--muted);
+    border: 1px solid rgba(255,255,255,0.12); white-space: nowrap;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+  .qual-btn:hover { background: rgba(255,255,255,0.12); color: #fff; }
+  .qual-btn.tier-0 { background: rgba(34,197,94,0.12); color: #4ade80; border-color: rgba(34,197,94,0.28); }
+  .qual-btn.tier-1 { background: rgba(56,189,248,0.12); color: #7dd3fc; border-color: rgba(56,189,248,0.28); }
+  .qual-btn.tier-2 { background: rgba(251,191,36,0.12); color: #fbbf24; border-color: rgba(251,191,36,0.28); }
+
+  .qual-popover {
+    position: fixed; left: 50%; bottom: 110px;
+    transform: translateX(-50%) translateY(10px) scale(0.97);
+    width: min(92vw, 380px); z-index: 96;
+    background: rgba(20, 22, 28, 0.96); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255,255,255,0.13); border-radius: 16px;
+    padding: 14px 14px 12px;
+    box-shadow: 0 16px 44px rgba(0,0,0,0.6);
+    opacity: 0; pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .qual-popover.open { opacity: 1; pointer-events: auto; transform: translateX(-50%) translateY(0) scale(1); }
+  .qual-pop-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; padding: 0 2px; }
+  .qual-pop-head strong { font-size: 14px; color: #fff; }
+  .qual-pop-live { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .qual-opts { display: flex; flex-direction: column; gap: 6px; }
+  .qual-opt {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    width: 100%; text-align: left; padding: 10px 12px; border-radius: 11px;
+    background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
+    color: var(--text); cursor: pointer; transition: background 0.12s, border-color 0.12s;
+  }
+  .qual-opt:hover { background: rgba(255,255,255,0.09); }
+  .qual-opt.active { background: rgba(34,197,94,0.13); border-color: rgba(34,197,94,0.45); }
+  .qual-opt-name { font-size: 13px; font-weight: 600; color: #fff; }
+  .qual-opt-desc { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .qual-opt-check { font-size: 13px; font-weight: 700; color: #4ade80; opacity: 0; }
+  .qual-opt.active .qual-opt-check { opacity: 1; }
 
   .modal-bg {
     position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 50;
@@ -674,6 +715,7 @@
       <span id="cur-time">0:00</span>
       <input id="seek-bar" type="range" min="0" max="100" value="0">
       <span id="load-status" class="load-status"><span class="load-dot"></span><span id="load-status-text"></span></span>
+      <button id="qual-btn" class="qual-btn" type="button" title="Audio quality & sample rate">Auto</button>
       <span id="tot-time">0:00</span>
     </div>
   </div>
@@ -698,6 +740,43 @@
   </div>
 </div>
 
+<div id="qual-popover" class="qual-popover" role="dialog" aria-label="Audio Quality">
+  <div class="qual-pop-head">
+    <strong>Audio Quality</strong>
+    <span id="qual-pop-live" class="qual-pop-live">Auto</span>
+  </div>
+  <div class="qual-opts">
+    <button class="qual-opt" type="button" data-qmode="auto">
+      <div>
+        <div class="qual-opt-name">Auto (Default)</div>
+        <div class="qual-opt-desc">Adapts bitrate to Bluetooth signal quality</div>
+      </div>
+      <span class="qual-opt-check">ON</span>
+    </button>
+    <button class="qual-opt" type="button" data-qmode="high">
+      <div>
+        <div class="qual-opt-name">High (Max Quality)</div>
+        <div class="qual-opt-desc">48 kHz · 256k AAC / 324k SBC</div>
+      </div>
+      <span class="qual-opt-check">ON</span>
+    </button>
+    <button class="qual-opt" type="button" data-qmode="balanced">
+      <div>
+        <div class="qual-opt-name">Balanced</div>
+        <div class="qual-opt-desc">48 kHz · 192k AAC / 240k SBC</div>
+      </div>
+      <span class="qual-opt-check">ON</span>
+    </button>
+    <button class="qual-opt" type="button" data-qmode="stable">
+      <div>
+        <div class="qual-opt-name">Stable (Anti-Stutter)</div>
+        <div class="qual-opt-desc">48 kHz · 128k AAC / 180k SBC</div>
+      </div>
+      <span class="qual-opt-check">ON</span>
+    </button>
+  </div>
+</div>
+
 <div id="auth-modal" class="modal-bg">
   <div class="modal">
     <h3 style="margin-top:0;">HQNode Access Token</h3>
@@ -715,13 +794,14 @@ const $ = id => document.getElementById(id);
 const audio = $('audio-el');
 const remoteAudio = $('remote-audio-el');
 
-let state = { target: 'web', queue: [], index: -1, status: 'idle', position: 0, volume: 30, max_remote_volume: 60, devices: [] };
+let state = { target: 'web', queue: [], index: -1, status: 'idle', position: 0, volume: 30, max_remote_volume: 60, quality_mode: 'auto', audio: null, devices: [] };
 let currentTrackLoaded = '';
 let likedTracks = [];
 let currentPlaylistTracks = [];
 let seeking = false;
 let volDragging = false;
 let volPopOpen = false;
+let qualPopOpen = false;
 let volPopTimer = null;
 let volSendThrottleTimer = null;
 let volPendingVal = null;
@@ -1105,6 +1185,7 @@ function syncAudioWithState() {
     remotePosAt = Date.now();
   }
   renderSeekProgress();
+  renderAudioQuality();
   syncRemoteAudio(cur);
   updateMediaSession(cur);
   syncLyricsWithCurrentTrack(cur);
@@ -1504,13 +1585,103 @@ $('vol-popover').addEventListener('pointerdown', e => {
   e.stopPropagation();
   resetVolPopTimer();
 });
-document.addEventListener('pointerdown', e => {
-  if (!volPopOpen) return;
-  if ($('vol-popover').contains(e.target) || $('vol-wrap').contains(e.target)) return;
+function fmtSampleRate(sr) {
+  if (!sr || sr <= 0) return '';
+  return (sr % 1000 === 0 ? (sr / 1000) : (sr / 1000).toFixed(1)) + 'kHz';
+}
+
+function renderAudioQuality() {
+  const btn = $('qual-btn');
+  const live = $('qual-pop-live');
+  const mode = state.quality_mode || (state.audio && state.audio.quality_mode) || 'auto';
+  document.querySelectorAll('.qual-opt').forEach(el => {
+    el.classList.toggle('active', el.dataset.qmode === mode);
+  });
+
+  btn.classList.remove('tier-0', 'tier-1', 'tier-2');
+  if (state.target === 'web') {
+    btn.textContent = 'Native';
+    btn.title = 'Browser native audio stream';
+    live.textContent = 'Browser native audio';
+    return;
+  }
+
+  const a = state.audio;
+  const modeLabel = mode === 'auto' ? 'Auto' : (mode.charAt(0).toUpperCase() + mode.slice(1));
+  if (a && (a.sample_rate > 0 || a.codec)) {
+    const sr = fmtSampleRate(a.sample_rate);
+    const codec = (a.codec || 'sbc').toUpperCase();
+    const br = a.bitrate > 0 ? Math.round(a.bitrate / 1000) + 'k' : '';
+    const specParts = [sr, br, codec].filter(Boolean).join(' ');
+    btn.textContent = mode === 'auto' ? specParts : `${modeLabel} · ${specParts}`;
+    if (a.bitrate > 0) {
+      btn.classList.add('tier-' + Math.max(0, Math.min(2, a.quality_tier || 0)));
+    }
+    const lqStr = (typeof a.link_quality === 'number' && a.link_quality >= 0) ? ` · LQ ${a.link_quality}` : '';
+    live.textContent = `${specParts || modeLabel}${lqStr}`;
+    btn.title = `Mode: ${modeLabel} · ${specParts}${lqStr} (click to change)`;
+  } else {
+    btn.textContent = modeLabel;
+    live.textContent = `Mode: ${modeLabel}`;
+    btn.title = `Audio quality: ${modeLabel} (click to change)`;
+  }
+}
+
+function openQualPopover() {
   closeVolPopover();
+  const pop = $('qual-popover');
+  const pb = document.querySelector('.player-bar');
+  const pbH = pb ? pb.getBoundingClientRect().height : 96;
+  pop.style.bottom = Math.round(pbH + 12) + 'px';
+  renderAudioQuality();
+  qualPopOpen = true;
+  pop.classList.add('open');
+}
+
+function closeQualPopover() {
+  if (!qualPopOpen) return;
+  qualPopOpen = false;
+  $('qual-popover').classList.remove('open');
+}
+
+$('qual-btn').addEventListener('click', e => {
+  e.stopPropagation();
+  if (state.target === 'web') {
+    showNotice('Browser uses original native stream directly');
+    return;
+  }
+  if (qualPopOpen) closeQualPopover();
+  else openQualPopover();
+});
+$('qual-popover').addEventListener('pointerdown', e => e.stopPropagation());
+document.querySelectorAll('.qual-opt').forEach(opt => {
+  opt.addEventListener('click', () => {
+    const mode = opt.dataset.qmode || 'auto';
+    closeQualPopover();
+    api('/api/player/quality', { method: 'POST', body: JSON.stringify({ mode }) })
+      .then(st => {
+        state = st;
+        syncAudioWithState();
+        const lbl = mode.charAt(0).toUpperCase() + mode.slice(1);
+        showNotice(`Audio quality set to ${lbl}`);
+      })
+      .catch(err => showNotice(err.message, true));
+  });
+});
+
+document.addEventListener('pointerdown', e => {
+  if (volPopOpen && !$('vol-popover').contains(e.target) && !$('vol-wrap').contains(e.target)) {
+    closeVolPopover();
+  }
+  if (qualPopOpen && !$('qual-popover').contains(e.target) && !$('qual-btn').contains(e.target)) {
+    closeQualPopover();
+  }
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && volPopOpen) closeVolPopover();
+  if (e.key === 'Escape') {
+    if (volPopOpen) closeVolPopover();
+    if (qualPopOpen) closeQualPopover();
+  }
 });
 $('seek-bar').oninput = () => { seeking = true; $('cur-time').textContent = fmtTime($('seek-bar').value); renderSeekProgress(); };
 $('seek-bar').onchange = e => {

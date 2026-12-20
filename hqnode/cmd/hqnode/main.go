@@ -996,6 +996,18 @@ func main() {
 		writeJSON(w, 200, playHub.Snapshot())
 	}))
 
+	mux.HandleFunc("/api/player/quality", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Mode string `json:"mode"` // auto, high, balanced, stable
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid json"})
+			return
+		}
+		playHub.SetQualityMode(req.Mode)
+		writeJSON(w, 200, playHub.Snapshot())
+	}))
+
 	// Proxied image endpoint for YouTube/Google thumbnails (routes via outbound interface + disk cache)
 	mux.HandleFunc("/api/img", requireAuth(imgProxy.ServeHTTP))
 

@@ -171,6 +171,9 @@ type Streamer struct {
 	startCh        chan struct{}
 	btTier         int
 	lastCongestion time.Time
+	activeBitrate  int
+	activeTier     int
+	activeLQ       int
 
 	loadMu          sync.Mutex
 	loadActive      bool
@@ -186,8 +189,76 @@ type Streamer struct {
 	loadSpeedBPS    int64
 }
 
-func (s *Streamer) selectQualityTier(mac string) (tier int, lq int) {
+func (s *Streamer) setActiveAudioSpec(bitrate, tier, lq int) {
+	s.mu.Lock()
+	s.activeBitrate = bitrate
+	s.activeTier = tier
+	s.activeLQ = lq
+	s.mu.Unlock()
+}
+
+// ActiveAudioSpec returns the current streaming bitrate (bps), quality tier (0..2), and BT link quality (-1 if unknown).
+func (s *Streamer) ActiveAudioSpec() (bitrate int, tier int, lq int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeBitrate, s.activeTier, s.activeLQ
+}
+
+// aacProfileForTier returns target libfdk_aac bitrate (bps) for the given quality tier,
+// strictly capped at the negotiated sink maxBitrate (e.g. 256000 on Tesla Model Y).
+func aacProfileForTier(maxBitrate, tier int) int {
+	if maxBitrate <= 0 {
+		maxBitrate = 256000
+	}
+	var target int
+	switch tier {
+	case 0:
+		target = 256000 // High: transparent AAC-LC (same ceiling as iPhone -> Tesla)
+	case 1:
+		target = 192000 // Balanced: crisp AAC-LC, ~33% less BT airtime
+	default:
+		target = 128000 // Stable: rock-solid anti-stutter under weak RF
+	}
+	if target > maxBitrate {
+		target = maxBitrate
+	}
+	return target
+}
+
+func buildEncodeArgs(codec string, sampleRate, bitrate int) []string {
+	if codec == "aac" {
+		return []string{
+			"-c:a", "libfdk_aac",
+			"-profile:a", "aac_low",
+			"-ar", strconv.Itoa(sampleRate),
+			"-ac", "2",
+			"-b:a", strconv.Itoa(bitrate),
+			"-f", "latm",
+			"-smc-interval", "1",
+			"pipe:1",
+		}
+	}
+	return []string{
+		"-f", "sbc", "-c:a", "sbc",
+		"-ar", strconv.Itoa(sampleRate),
+		"-ac", "2",
+		"-b:a", strconv.Itoa(bitrate),
+		"pipe:1",
+	}
+}
+
+func (s *Streamer) selectQualityTier(mac string) (tier int, lq int, adaptive bool) {
 	lq = readBTLinkQuality(mac)
+	mode := s.ep.QualityMode()
+	switch mode {
+	case "high":
+		return 0, lq, false
+	case "balanced":
+		return 1, lq, false
+	case "stable":
+		return 2, lq, false
+	}
+
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -214,7 +285,7 @@ func (s *Streamer) selectQualityTier(mac string) (tier int, lq int) {
 		s.btTier--
 		s.lastCongestion = now
 	}
-	return s.btTier, lq
+	return s.btTier, lq, true
 }
 
 func (s *Streamer) stepDownQualityTier(currentTier int, mac string) (nextTier int, lq int) {
@@ -468,35 +539,41 @@ func (s *Streamer) Stop() {
 
 // PlayTestChime generates a 2-second 3-note chime via ffmpeg and streams it over A2DP.
 func (s *Streamer) PlayTestChime() error {
-	_, _, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
+	_, _, codec, sampleRate, maxBitpool, maxBitrate, _, err := s.ep.transportInfo()
 	if err != nil {
 		return err
 	}
 	volGain := s.ep.streamVolumeGain(0.35)
-	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
+	var bitrate int
+	if codec == "aac" {
+		bitrate = aacProfileForTier(maxBitrate, 1)
+	} else {
+		_, bitrate = sbcBitrateForConfig(sampleRate, maxBitpool)
+	}
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-f", "lavfi", "-i", "sine=frequency=523:duration=0.55",
 		"-f", "lavfi", "-i", "sine=frequency=659:duration=0.55",
 		"-f", "lavfi", "-i", "sine=frequency=784:duration=0.75",
 		"-filter_complex", fmt.Sprintf("[0:a][1:a][2:a]concat=n=3:v=0:a=1,volume=%.3f", volGain),
-		"-f", "sbc", "-c:a", "sbc",
-		"-ar", strconv.Itoa(sampleRate),
-		"-ac", "2",
-		"-b:a", strconv.Itoa(bitrate),
-		"pipe:1",
 	}
-	return s.streamFFmpeg(args)
+	args = append(args, buildEncodeArgs(codec, sampleRate, bitrate)...)
+	return s.streamFFmpeg(args, bitrate)
 }
 
 // PlayTone plays a short notification tone ("hotspot", "cellular", or "error") over A2DP.
 func (s *Streamer) PlayTone(kind string) error {
-	_, _, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
+	_, _, codec, sampleRate, maxBitpool, maxBitrate, _, err := s.ep.transportInfo()
 	if err != nil {
 		return err
 	}
 	volGain := s.ep.streamVolumeGain(0.35)
-	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
+	var bitrate int
+	if codec == "aac" {
+		bitrate = aacProfileForTier(maxBitrate, 1)
+	} else {
+		_, bitrate = sbcBitrateForConfig(sampleRate, maxBitpool)
+	}
 	var f1, f2 int
 	switch kind {
 	case "hotspot":
@@ -511,43 +588,40 @@ func (s *Streamer) PlayTone(kind string) error {
 		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:duration=0.22", f1),
 		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:duration=0.35", f2),
 		"-filter_complex", fmt.Sprintf("[0:a][1:a]concat=n=2:v=0:a=1,volume=%.3f", volGain),
-		"-f", "sbc", "-c:a", "sbc",
-		"-ar", strconv.Itoa(sampleRate),
-		"-ac", "2",
-		"-b:a", strconv.Itoa(bitrate),
-		"pipe:1",
 	}
-	return s.streamFFmpeg(args)
+	args = append(args, buildEncodeArgs(codec, sampleRate, bitrate)...)
+	return s.streamFFmpeg(args, bitrate)
 }
 
 // PlayInput streams any ffmpeg-supported input (file or HTTP audio stream URL) over A2DP.
 func (s *Streamer) PlayInput(input string) error {
-	_, _, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
+	_, _, codec, sampleRate, maxBitpool, maxBitrate, _, err := s.ep.transportInfo()
 	if err != nil {
 		return err
 	}
 	volGain := s.ep.streamVolumeGain(musicHeadroom)
-	_, bitrate := sbcBitrateForConfig(sampleRate, maxBitpool)
+	var bitrate int
+	if codec == "aac" {
+		bitrate = aacProfileForTier(maxBitrate, 0)
+	} else {
+		_, bitrate = sbcBitrateForConfig(sampleRate, maxBitpool)
+	}
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
 		"-i", input,
 		"-vn",
 		"-af", fmt.Sprintf("volume=%.3f", volGain),
-		"-f", "sbc", "-c:a", "sbc",
-		"-ar", strconv.Itoa(sampleRate),
-		"-ac", "2",
-		"-b:a", strconv.Itoa(bitrate),
-		"pipe:1",
 	}
-	return s.streamFFmpeg(args)
+	args = append(args, buildEncodeArgs(codec, sampleRate, bitrate)...)
+	return s.streamFFmpeg(args, bitrate)
 }
 
 // PlayHTTPStream fetches an HTTP/HTTPS audio stream using Go's net/http (so HTTPS & Bearer auth
-// work regardless of whether OpenWrt ffmpeg has TLS compiled in) and pipes it into ffmpeg -> SBC -> A2DP.
+// work regardless of whether OpenWrt ffmpeg has TLS compiled in) and pipes it into ffmpeg -> AAC/SBC -> A2DP.
 // Returns (completedNaturally, err).
 func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
-	_, _, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
+	_, _, codec, sampleRate, maxBitpool, maxBitrate, _, err := s.ep.transportInfo()
 	if err != nil {
 		return false, err
 	}
@@ -595,20 +669,23 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 	bufferedBody := s.newBufferedStreamReader(ctx, resp.Body)
 
 	volGain := s.ep.streamVolumeGain(musicHeadroom)
-	tier, lq := s.selectQualityTier(s.ep.deviceMACAddr())
-	_, bitrate, mtuCap := sbcProfileForTier(sampleRate, maxBitpool, tier)
+	tier, lq, adaptive := s.selectQualityTier(s.ep.deviceMACAddr())
+	var bitrate, mtuCap int
+	if codec == "aac" {
+		bitrate = aacProfileForTier(maxBitrate, tier)
+		mtuCap = maxL2CAPMTU
+	} else {
+		_, bitrate, mtuCap = sbcProfileForTier(sampleRate, maxBitpool, tier)
+	}
+	s.setActiveAudioSpec(bitrate, tier, lq)
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-i", "pipe:0",
 		"-vn",
 		"-af", fmt.Sprintf("volume=%.3f", volGain),
-		"-f", "sbc", "-c:a", "sbc",
-		"-ar", strconv.Itoa(sampleRate),
-		"-ac", "2",
-		"-b:a", strconv.Itoa(bitrate),
-		"pipe:1",
 	}
-	return s.streamFFmpegWithContext(ctx, args, bufferedBody, tier, lq, mtuCap, true)
+	args = append(args, buildEncodeArgs(codec, sampleRate, bitrate)...)
+	return s.streamFFmpegWithContext(ctx, args, bufferedBody, bitrate, tier, lq, mtuCap, adaptive)
 }
 
 func (s *Streamer) clearStreaming(done chan struct{}) {
@@ -622,7 +699,7 @@ func (s *Streamer) clearStreaming(done chan struct{}) {
 	close(done)
 }
 
-func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
+func (s *Streamer) streamFFmpeg(ffmpegArgs []string, bitrate int) error {
 	s.Stop()
 
 	s.playMu.Lock()
@@ -641,12 +718,12 @@ func (s *Streamer) streamFFmpeg(ffmpegArgs []string) error {
 		s.clearStreaming(done)
 	}()
 
-	_, err := s.streamFFmpegWithContext(ctx, ffmpegArgs, nil, 0, -1, maxL2CAPMTU, false)
+	_, err := s.streamFFmpegWithContext(ctx, ffmpegArgs, nil, bitrate, 0, -1, maxL2CAPMTU, false)
 	return err
 }
 
-func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []string, stdin io.Reader, tier, initLQ, mtuCap int, adaptive bool) (bool, error) {
-	conn, tPath, sampleRate, maxBitpool, _, err := s.ep.transportInfo()
+func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []string, stdin io.Reader, bitrate, tier, initLQ, mtuCap int, adaptive bool) (bool, error) {
+	conn, tPath, codec, sampleRate, maxBitpool, _, _, err := s.ep.transportInfo()
 	if err != nil {
 		return false, err
 	}
@@ -686,6 +763,10 @@ func (s *Streamer) streamFFmpegWithContext(ctx context.Context, ffmpegArgs []str
 	}
 	if err := cmd.Start(); err != nil {
 		return false, fmt.Errorf("start ffmpeg: %w", err)
+	}
+
+	if codec == "aac" {
+		return s.streamAACLoop(streamCtx, streamCancel, cmd, stdout, stderrBuf, rawFD, writeMTU, sampleRate, bitrate, tier, initLQ, adaptive)
 	}
 
 	frameCh := make(chan sbcFrame, 256)
@@ -1085,4 +1166,303 @@ func readSBCFrame(r *bufio.Reader, expectedSampleRate int) (sbcFrame, error) {
 			bitpool:    bitpool,
 		}, nil
 	}
+}
+
+// readLOASFrame reads one LOAS AudioSyncStream frame from ffmpeg (-f latm -smc-interval 1)
+// and strips its 3-byte sync/length header to yield the raw RFC 3016 AudioMuxElement for A2DP AAC RTP.
+func readLOASFrame(r *bufio.Reader) ([]byte, error) {
+	for {
+		b0, err := r.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		if b0 != 0x56 {
+			continue
+		}
+		peek, err := r.Peek(2)
+		if err != nil {
+			return nil, err
+		}
+		if (peek[0] & 0xE0) != 0xE0 {
+			continue
+		}
+		muxLen := (int(peek[0]&0x1F) << 8) | int(peek[1])
+		if muxLen <= 0 || muxLen > 8192 {
+			continue
+		}
+		if _, err := r.Discard(2); err != nil {
+			return nil, err
+		}
+		elem := make([]byte, muxLen)
+		if _, err := io.ReadFull(r, elem); err != nil {
+			return nil, err
+		}
+		return elem, nil
+	}
+}
+
+// streamAACLoop reads LOAS AudioMuxElements from ffmpeg and streams RFC 3016 RTP packets over L2CAP.
+func (s *Streamer) streamAACLoop(
+	streamCtx context.Context,
+	streamCancel context.CancelFunc,
+	cmd *exec.Cmd,
+	stdout io.ReadCloser,
+	stderrBuf *limitedBuffer,
+	rawFD int,
+	writeMTU uint16,
+	sampleRate, bitrate, tier, initLQ int,
+	adaptive bool,
+) (bool, error) {
+	const aacFrameSamples = 1024
+
+	frameCh := make(chan []byte, 64)
+	readErrCh := make(chan error, 1)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer close(frameCh)
+		reader := bufio.NewReaderSize(stdout, 64*1024)
+		for {
+			elem, rerr := readLOASFrame(reader)
+			if rerr != nil {
+				if rerr != io.EOF {
+					readErrCh <- rerr
+				}
+				return
+			}
+			select {
+			case frameCh <- elem:
+			case <-streamCtx.Done():
+				return
+			}
+		}
+	}()
+
+	defer func() {
+		streamCancel()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-readerDone
+		_ = cmd.Wait()
+	}()
+
+	mtu := int(writeMTU)
+	if mtu < 128 {
+		mtu = maxL2CAPMTU
+	}
+	maxPayload := mtu - rtpHeaderSize
+
+	// Prebuffer 6 AAC frames (~128 ms @ 48 kHz) before anchoring pacing clock.
+	prebuf := make([][]byte, 0, 6)
+	eof := false
+	for len(prebuf) < 6 {
+		select {
+		case <-streamCtx.Done():
+			return false, nil
+		case elem, ok := <-frameCh:
+			if !ok {
+				eof = true
+			} else {
+				prebuf = append(prebuf, elem)
+			}
+		}
+		if eof {
+			break
+		}
+	}
+
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	sleepCtx := func(d time.Duration) error {
+		if d <= 0 {
+			return nil
+		}
+		timer.Reset(d)
+		select {
+		case <-streamCtx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return streamCtx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+
+	var (
+		seq             uint16 = 1
+		rtpTimestamp    uint32
+		totalSamples    int64
+		startTime       time.Time
+		lastWriteTime   time.Time
+		pacingStarted   bool
+		loggedHeader    bool
+		winStart        time.Time
+		winStartSamples int64
+		winWriteBlocked time.Duration
+		consecSlowWins  int
+	)
+
+	prebufIdx := 0
+	nextFrame := func() ([]byte, bool) {
+		if prebufIdx < len(prebuf) {
+			f := prebuf[prebufIdx]
+			prebufIdx++
+			return f, true
+		}
+		if eof {
+			return nil, false
+		}
+		select {
+		case <-streamCtx.Done():
+			return nil, false
+		case f, ok := <-frameCh:
+			if !ok {
+				eof = true
+				return nil, false
+			}
+			return f, true
+		}
+	}
+
+	for {
+		elem, ok := nextFrame()
+		if !ok {
+			break
+		}
+		if !loggedHeader {
+			loggedHeader = true
+			log.Printf("a2dp: stream started codec=aac mode=%s tier=%d lq=%d bitrate=%d rate=%d writeMTU=%d firstFrame=%d",
+				s.ep.QualityMode(), tier, initLQ, bitrate, sampleRate, writeMTU, len(elem))
+		}
+
+		// Pace per AAC-LC frame (1024 samples = 21.33 ms @ 48 kHz).
+		now := time.Now()
+		if !pacingStarted {
+			startTime = now
+			winStart = now
+			pacingStarted = true
+		} else {
+			elapsedAudio := time.Duration(totalSamples) * time.Second / time.Duration(sampleRate)
+			targetTime := startTime.Add(elapsedAudio)
+			wait := targetTime.Sub(now)
+			if wait < -stallReanchor {
+				startTime = now.Add(-elapsedAudio)
+				wait = 0
+			}
+			if minWait := minPacketGap - now.Sub(lastWriteTime); minWait > wait {
+				wait = minWait
+			}
+			if wait > 500*time.Microsecond {
+				if err := sleepCtx(wait); err != nil {
+					if streamCtx.Err() != nil {
+						return false, nil
+					}
+					return false, err
+				}
+			}
+		}
+
+		// RFC 3016: send AudioMuxElement in 1 packet (M=1), or fragment cleanly across writeMTU (M=0..1).
+		for off := 0; off < len(elem); off += maxPayload {
+			end := off + maxPayload
+			if end > len(elem) {
+				end = len(elem)
+			}
+			isLast := end == len(elem)
+			if off > 0 {
+				if minWait := minPacketGap - time.Since(lastWriteTime); minWait > 500*time.Microsecond {
+					if err := sleepCtx(minWait); err != nil {
+						if streamCtx.Err() != nil {
+							return false, nil
+						}
+						return false, err
+					}
+				}
+			}
+			pkt := &rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					Marker:         isLast,
+					PayloadType:    96,
+					SequenceNumber: seq,
+					Timestamp:      rtpTimestamp,
+					SSRC:           0xF50A2D02,
+				},
+				Payload: elem[off:end],
+			}
+			raw, err := pkt.Marshal()
+			if err != nil {
+				return false, err
+			}
+			writeStart := time.Now()
+			if err := writeL2CAPPacket(streamCtx, rawFD, raw); err != nil {
+				if streamCtx.Err() != nil {
+					return false, nil
+				}
+				return false, fmt.Errorf("write A2DP AAC socket: %w", err)
+			}
+			writeEnd := time.Now()
+			lastWriteTime = writeEnd
+			winWriteBlocked += writeEnd.Sub(writeStart)
+			s.markPacketWritten(writeEnd, seq == 1)
+			if seq == 1 {
+				s.notifyPlaybackStarted()
+			}
+			seq++
+		}
+
+		rtpTimestamp += aacFrameSamples
+		totalSamples += aacFrameSamples
+		s.elapsedSec.Store(totalSamples / int64(sampleRate))
+
+		if adaptive && tier < 2 {
+			if wallDelta := lastWriteTime.Sub(winStart); wallDelta >= time.Second {
+				audioDelta := time.Duration(totalSamples-winStartSamples) * time.Second / time.Duration(sampleRate)
+				if audioDelta < wallDelta*85/100 && winWriteBlocked > wallDelta*45/100 {
+					consecSlowWins++
+					if consecSlowWins >= 3 {
+						nextTier, curLQ := s.stepDownQualityTier(tier, s.ep.deviceMACAddr())
+						log.Printf("a2dp: BT AAC backpressure (audio=%.2fs in %.2fs, writeBlocked=%.2fs, lq=%d); stepping down tier %d -> %d",
+							audioDelta.Seconds(), wallDelta.Seconds(), winWriteBlocked.Seconds(), curLQ, tier, nextTier)
+						return false, ErrBTBackpressure
+					}
+				} else {
+					consecSlowWins = 0
+				}
+				winStart = lastWriteTime
+				winStartSamples = totalSamples
+				winWriteBlocked = 0
+			}
+		}
+	}
+
+	if streamCtx.Err() != nil {
+		return false, nil
+	}
+	select {
+	case rerr := <-readErrCh:
+		if rerr != nil {
+			return false, rerr
+		}
+	default:
+	}
+	if totalSamples == 0 {
+		if msg := stderrBuf.String(); msg != "" {
+			return false, fmt.Errorf("ffmpeg produced no AAC audio: %s", msg)
+		}
+		return false, fmt.Errorf("ffmpeg produced no AAC audio")
+	}
+	return true, nil
 }

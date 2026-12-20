@@ -233,7 +233,7 @@ func main() {
 
 		sinkLabel := ""
 		if epStatus.Connected {
-			sinkLabel = fmt.Sprintf("%s (%d Hz SBC)", epStatus.DeviceMAC, epStatus.SampleRate)
+			sinkLabel = fmt.Sprintf("%s (%d Hz %s)", epStatus.DeviceMAC, epStatus.SampleRate, strings.ToUpper(epStatus.Codec))
 		}
 
 		writeJSON(w, 200, StatusResponse{

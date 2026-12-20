@@ -337,6 +337,12 @@ func (c *Client) pushState() {
 		"bt_connected":      epSt.Connected,
 		"a2dp_ready":        epSt.Connected,
 		"net_mode":          netMode,
+		"codec":             epSt.Codec,
+		"sample_rate":       epSt.SampleRate,
+		"bitrate":           epSt.Bitrate,
+		"quality_mode":      epSt.QualityMode,
+		"quality_tier":      epSt.QualityTier,
+		"link_quality":      epSt.LinkQuality,
 		"load_pct":          loadPct,
 		"load_bps":          load.SpeedBPS,
 		"buffering":         load.Buffering,
@@ -474,6 +480,7 @@ func (c *Client) handleCommand(raw []byte) {
 		Duration  int    `json:"duration"`
 		Position  int    `json:"position"`
 		Volume    int    `json:"volume"`
+		Quality   string `json:"quality"`
 		StreamURL string `json:"stream_url"`
 	}
 	if json.Unmarshal(raw, &cmd) != nil {
@@ -543,6 +550,27 @@ func (c *Client) handleCommand(raw []byte) {
 	case "set_volume":
 		c.ep.SetVolume(cmd.Volume)
 		c.pushState()
+
+	case "set_quality":
+		c.ep.SetQualityMode(cmd.Quality)
+		c.mu.Lock()
+		wasPlaying := c.playStatus == "playing"
+		tid := c.trackID
+		title := c.title
+		artist := c.artist
+		album := c.album
+		dur := c.duration
+		sp := c.streamPath
+		pos := c.basePos
+		if wasPlaying {
+			pos += c.ep.ElapsedSec()
+		}
+		c.mu.Unlock()
+		if wasPlaying && tid != "" && sp != "" {
+			c.startPlayback(tid, title, artist, album, dur, sp, pos)
+		} else {
+			c.pushState()
+		}
 	}
 }
 

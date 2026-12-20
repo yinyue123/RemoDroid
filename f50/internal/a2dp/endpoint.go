@@ -17,8 +17,10 @@ const (
 	bluezService       = "org.bluez"
 	adapterPath        = dbus.ObjectPath("/org/bluez/hci0")
 	endpointPath       = dbus.ObjectPath("/org/f50bt/a2dp/source")
+	aacEndpointPath    = dbus.ObjectPath("/org/f50bt/a2dp/source_aac")
 	a2dpSourceUUID     = "0000110a-0000-1000-8000-00805f9b34fb"
 	sbcCodecID     byte = 0x00
+	aacCodecID     byte = 0x02
 
 	// MaxRemoteVolume is the strict safety ceiling (0..100%) for any programmatic
 	// or Web UI volume write to the car. Higher volumes must be set manually on the car.
@@ -26,6 +28,17 @@ const (
 	maxAVRCPVolume  uint16 = 76 // floor(60 * 127 / 100) = 76 (~59.8%)
 	fallbackSoftVol        = 30 // safe default only for non-AVRCP sinks without hardware volume
 )
+
+// NormalizeQualityMode validates and normalizes user-selectable audio quality mode.
+// Default is "auto" (adapts bitrate to live Bluetooth link quality).
+func NormalizeQualityMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "high", "balanced", "stable":
+		return strings.ToLower(strings.TrimSpace(mode))
+	default:
+		return "auto"
+	}
+}
 
 const endpointIntrospectXML = `
 <node>
@@ -52,8 +65,14 @@ type Status struct {
 	Connected       bool   `json:"connected"`
 	Transport       string `json:"transport"`
 	DeviceMAC       string `json:"device_mac"`
+	Codec           string `json:"codec"` // "aac" or "sbc"
 	SampleRate      int    `json:"sample_rate"`
 	MaxBitpool      int    `json:"max_bitpool"`
+	MaxBitrate      int    `json:"max_bitrate"`
+	Bitrate         int    `json:"bitrate"`       // active streaming bitrate in bps
+	QualityMode     string `json:"quality_mode"`  // "auto", "high", "balanced", "stable"
+	QualityTier     int    `json:"quality_tier"`  // 0=high, 1=balanced, 2=stable
+	LinkQuality     int    `json:"link_quality"`  // Bluetooth HCI LQ (0..255, -1 if unavailable)
 	Volume          int    `json:"volume"`
 	VolumeKnown     bool   `json:"volume_known"`
 	AVRCPVolume     bool   `json:"avrcp_volume"`
@@ -61,21 +80,44 @@ type Status struct {
 	Streaming       bool   `json:"streaming"`
 }
 
-// Endpoint implements org.bluez.MediaEndpoint1 for A2DP SBC Audio Source.
+// Endpoint implements org.bluez.MediaEndpoint1 for A2DP Audio Source (AAC preferred, SBC fallback).
 type Endpoint struct {
 	mu              sync.Mutex
 	conn            *dbus.Conn
 	registered      bool
 	transportPath   dbus.ObjectPath
 	deviceMAC       string
+	codec           string // "aac" or "sbc"
 	sampleRate      int
 	maxBitpool      int
+	maxBitrate      int
+	qualityMode     string // "auto", "high", "balanced", "stable"
 	volume          int
 	volumeKnown     bool
 	avrcpVolume     bool
 	streamer        *Streamer
 	onConnected     func(mac string)
 	onVolumeChanged func(vol int)
+}
+
+type aacEndpoint struct {
+	ep *Endpoint
+}
+
+func (a *aacEndpoint) SelectConfiguration(caps []byte) ([]byte, *dbus.Error) {
+	return a.ep.selectAACConfiguration(caps)
+}
+
+func (a *aacEndpoint) SetConfiguration(transport dbus.ObjectPath, properties map[string]dbus.Variant) *dbus.Error {
+	return a.ep.setAACConfiguration(transport, properties)
+}
+
+func (a *aacEndpoint) ClearConfiguration(transport dbus.ObjectPath) *dbus.Error {
+	return a.ep.ClearConfiguration(transport)
+}
+
+func (a *aacEndpoint) Release() *dbus.Error {
+	return a.ep.Release()
 }
 
 // SetOnConnected registers a callback invoked asynchronously whenever an A2DP sink connects.
@@ -93,16 +135,39 @@ func (ep *Endpoint) SetOnVolumeChanged(fn func(vol int)) {
 	ep.mu.Unlock()
 }
 
-// NewEndpoint connects to the system D-Bus and registers the BlueZ A2DP Source endpoint.
+// NewEndpoint connects to the system D-Bus and registers BlueZ A2DP Source endpoints (AAC + SBC).
 func NewEndpoint() *Endpoint {
 	ep := &Endpoint{
-		sampleRate: 44100,
-		maxBitpool: 53,
-		volume:     0,
+		codec:       "sbc",
+		sampleRate:  48000,
+		maxBitpool:  53,
+		maxBitrate:  256000,
+		qualityMode: "auto",
+		volume:      0,
 	}
 	ep.streamer = NewStreamer(ep)
 	go ep.registerLoop()
 	return ep
+}
+
+// SetQualityMode sets the audio quality policy ("auto", "high", "balanced", "stable").
+func (ep *Endpoint) SetQualityMode(mode string) string {
+	norm := NormalizeQualityMode(mode)
+	ep.mu.Lock()
+	ep.qualityMode = norm
+	ep.mu.Unlock()
+	log.Printf("a2dp: quality mode set to %s", norm)
+	return norm
+}
+
+// QualityMode returns the current audio quality policy.
+func (ep *Endpoint) QualityMode() string {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	if ep.qualityMode == "" {
+		return "auto"
+	}
+	return ep.qualityMode
 }
 
 func (ep *Endpoint) registerLoop() {
@@ -129,6 +194,12 @@ func (ep *Endpoint) tryRegister() error {
 		if err != nil {
 			return fmt.Errorf("connect system dbus: %w", err)
 		}
+		if err := conn.Export(&aacEndpoint{ep: ep}, aacEndpointPath, "org.bluez.MediaEndpoint1"); err != nil {
+			return fmt.Errorf("export AAC MediaEndpoint1: %w", err)
+		}
+		if err := conn.Export(introspect.Introspectable(endpointIntrospectXML), aacEndpointPath, "org.freedesktop.DBus.Introspectable"); err != nil {
+			return fmt.Errorf("export AAC Introspectable: %w", err)
+		}
 		if err := conn.Export(ep, endpointPath, "org.bluez.MediaEndpoint1"); err != nil {
 			return fmt.Errorf("export MediaEndpoint1: %w", err)
 		}
@@ -138,6 +209,26 @@ func (ep *Endpoint) tryRegister() error {
 		ep.mu.Lock()
 		ep.conn = conn
 		ep.mu.Unlock()
+	}
+
+	obj := conn.Object(bluezService, adapterPath)
+
+	// Register AAC Source endpoint FIRST so sinks supporting MPEG-2,4 AAC (e.g. Tesla Model Y sep2)
+	// automatically negotiate 48 kHz AAC (libfdk_aac up to 256 kbps), while SBC-only sinks fall back to SBC.
+	// Octet 0: 0xC0 (MPEG-2 AAC LC + MPEG-4 AAC LC)
+	// Octet 1: 0x01 (44.1 kHz)
+	// Octet 2: 0x84 (48 kHz + Stereo 2ch)
+	// Octet 3-5: 0x83 0xE8 0x00 (VBR=1 + max bitrate 256000 bps = 0x03E800)
+	aacCaps := []byte{0xC0, 0x01, 0x84, 0x83, 0xE8, 0x00}
+	aacProps := map[string]dbus.Variant{
+		"UUID":         dbus.MakeVariant(a2dpSourceUUID),
+		"Codec":        dbus.MakeVariant(aacCodecID),
+		"Capabilities": dbus.MakeVariant(aacCaps),
+	}
+	if call := obj.Call("org.bluez.Media1.RegisterEndpoint", 0, aacEndpointPath, aacProps); call.Err != nil {
+		if !strings.Contains(call.Err.Error(), "AlreadyExists") {
+			log.Printf("a2dp: RegisterEndpoint AAC warning: %v", call.Err)
+		}
 	}
 
 	// SBC capabilities matching what FFmpeg's sbcenc produces at 180-420 kbps:
@@ -151,7 +242,6 @@ func (ep *Endpoint) tryRegister() error {
 		"Capabilities": dbus.MakeVariant(caps),
 	}
 
-	obj := conn.Object(bluezService, adapterPath)
 	call := obj.Call("org.bluez.Media1.RegisterEndpoint", 0, endpointPath, props)
 	if call.Err != nil {
 		// If already registered, treat as success.
@@ -163,7 +253,7 @@ func (ep *Endpoint) tryRegister() error {
 	ep.mu.Lock()
 	ep.registered = true
 	ep.mu.Unlock()
-	log.Printf("a2dp: registered BlueZ A2DP Source (SBC) endpoint at %s", endpointPath)
+	log.Printf("a2dp: registered BlueZ A2DP Source endpoints: AAC (%s) + SBC (%s)", aacEndpointPath, endpointPath)
 	go ep.syncExistingTransportVolume()
 	return nil
 }
@@ -349,6 +439,7 @@ func (ep *Endpoint) SetConfiguration(transport dbus.ObjectPath, properties map[s
 	ep.mu.Lock()
 	ep.transportPath = transport
 	ep.deviceMAC = devMAC
+	ep.codec = "sbc"
 	ep.sampleRate = sampleRate
 	ep.maxBitpool = maxBitpool
 	ep.volumeKnown = false
@@ -362,7 +453,111 @@ func (ep *Endpoint) SetConfiguration(transport dbus.ObjectPath, properties map[s
 		}
 	}
 
-	log.Printf("a2dp: SetConfiguration transport=%s device=%s cfg=%s rate=%d maxBitpool=%d", transport, devMAC, cfgHex, sampleRate, maxBitpool)
+	log.Printf("a2dp: SetConfiguration (SBC) transport=%s device=%s cfg=%s rate=%d maxBitpool=%d", transport, devMAC, cfgHex, sampleRate, maxBitpool)
+	go ep.syncVolumeFromTransport(transport)
+	go optimizeBTRadio(true)
+	if onConn != nil {
+		go onConn(devMAC)
+	}
+	return nil
+}
+
+// selectAACConfiguration negotiates A2DP MPEG-2,4 AAC parameters with an AAC-capable sink (e.g. Tesla sep2).
+func (ep *Endpoint) selectAACConfiguration(caps []byte) ([]byte, *dbus.Error) {
+	if len(caps) < 6 {
+		return nil, dbus.NewError("org.bluez.Error.InvalidArguments", []any{"AAC capabilities too short"})
+	}
+	var b0 byte
+	switch {
+	case caps[0]&0x80 != 0: // MPEG-2 AAC LC (standard A2DP AAC)
+		b0 = 0x80
+	case caps[0]&0x40 != 0: // MPEG-4 AAC LC
+		b0 = 0x40
+	default:
+		return nil, dbus.NewError("org.bluez.Error.InvalidArguments", []any{"unsupported AAC object type"})
+	}
+
+	var b1, b2 byte
+	switch {
+	case caps[2]&0x80 != 0: // 48 kHz preferred (native YouTube Opus rate)
+		b2 |= 0x80
+	case caps[1]&0x01 != 0: // 44.1 kHz
+		b1 |= 0x01
+	default:
+		return nil, dbus.NewError("org.bluez.Error.InvalidArguments", []any{"unsupported AAC sample rate"})
+	}
+
+	if caps[2]&0x04 != 0 { // Stereo (2 channels)
+		b2 |= 0x04
+	} else if caps[2]&0x08 != 0 { // Mono fallback
+		b2 |= 0x08
+	} else {
+		return nil, dbus.NewError("org.bluez.Error.InvalidArguments", []any{"unsupported AAC channel mode"})
+	}
+
+	sinkBitrate := (int(caps[3]&0x7F) << 16) | (int(caps[4]) << 8) | int(caps[5])
+	bitrate := 256000
+	if sinkBitrate > 0 && sinkBitrate < bitrate {
+		bitrate = sinkBitrate
+	}
+	b3 := byte((bitrate >> 16) & 0x7F)
+	if caps[3]&0x80 != 0 { // VBR supported
+		b3 |= 0x80
+	}
+	b4 := byte((bitrate >> 8) & 0xFF)
+	b5 := byte(bitrate & 0xFF)
+
+	selected := []byte{b0, b1, b2, b3, b4, b5}
+	log.Printf("a2dp: SelectConfiguration (AAC) caps=%x -> selected=%x (bitrate=%d)", caps, selected, bitrate)
+	return selected, nil
+}
+
+// setAACConfiguration is called by BlueZ when an A2DP AAC transport is established.
+func (ep *Endpoint) setAACConfiguration(transport dbus.ObjectPath, properties map[string]dbus.Variant) *dbus.Error {
+	sampleRate := 48000
+	maxBitrate := 256000
+	var cfgHex string
+	if v, ok := properties["Configuration"]; ok {
+		if cfg, ok := v.Value().([]byte); ok && len(cfg) >= 6 {
+			cfgHex = fmt.Sprintf("%x", cfg)
+			if cfg[2]&0x80 != 0 {
+				sampleRate = 48000
+			} else if cfg[1]&0x01 != 0 {
+				sampleRate = 44100
+			}
+			if br := (int(cfg[3]&0x7F) << 16) | (int(cfg[4]) << 8) | int(cfg[5]); br > 0 {
+				maxBitrate = br
+			}
+		}
+	}
+
+	devMAC := extractMACFromPath(string(transport))
+	if v, ok := properties["Device"]; ok {
+		if devPath, ok := v.Value().(dbus.ObjectPath); ok {
+			if m := extractMACFromPath(string(devPath)); m != "" {
+				devMAC = m
+			}
+		}
+	}
+
+	ep.mu.Lock()
+	ep.transportPath = transport
+	ep.deviceMAC = devMAC
+	ep.codec = "aac"
+	ep.sampleRate = sampleRate
+	ep.maxBitrate = maxBitrate
+	ep.volumeKnown = false
+	ep.avrcpVolume = false
+	onConn := ep.onConnected
+	ep.mu.Unlock()
+
+	if v, ok := properties["Volume"]; ok {
+		if btVol, ok := parseDBusUint16(v.Value()); ok {
+			ep.applyCarAVRCPVolume(btVol, "SetConfiguration")
+		}
+	}
+
+	log.Printf("a2dp: SetConfiguration (AAC) transport=%s device=%s cfg=%s rate=%d maxBitrate=%d", transport, devMAC, cfgHex, sampleRate, maxBitrate)
 	go ep.syncVolumeFromTransport(transport)
 	go optimizeBTRadio(true)
 	if onConn != nil {
@@ -405,17 +600,42 @@ func (ep *Endpoint) Release() *dbus.Error {
 // Status returns the current A2DP status for the HTTP/LuCI API.
 func (ep *Endpoint) Status() Status {
 	ep.mu.Lock()
-	defer ep.mu.Unlock()
+	reg := ep.registered
+	tPath := ep.transportPath
+	mac := ep.deviceMAC
+	codec := ep.codec
+	sr := ep.sampleRate
+	maxBP := ep.maxBitpool
+	maxBR := ep.maxBitrate
+	qMode := ep.qualityMode
+	vol := ep.volume
+	volKnown := ep.volumeKnown
+	avrcpVol := ep.avrcpVolume
+	ep.mu.Unlock()
+
+	if codec == "" {
+		codec = "sbc"
+	}
+	if qMode == "" {
+		qMode = "auto"
+	}
+	curBR, curTier, curLQ := ep.streamer.ActiveAudioSpec()
 	return Status{
-		Registered:      ep.registered,
-		Connected:       ep.transportPath != "",
-		Transport:       string(ep.transportPath),
-		DeviceMAC:       ep.deviceMAC,
-		SampleRate:      ep.sampleRate,
-		MaxBitpool:      ep.maxBitpool,
-		Volume:          ep.volume,
-		VolumeKnown:     ep.volumeKnown,
-		AVRCPVolume:     ep.avrcpVolume,
+		Registered:      reg,
+		Connected:       tPath != "",
+		Transport:       string(tPath),
+		DeviceMAC:       mac,
+		Codec:           codec,
+		SampleRate:      sr,
+		MaxBitpool:      maxBP,
+		MaxBitrate:      maxBR,
+		Bitrate:         curBR,
+		QualityMode:     qMode,
+		QualityTier:     curTier,
+		LinkQuality:     curLQ,
+		Volume:          vol,
+		VolumeKnown:     volKnown,
+		AVRCPVolume:     avrcpVol,
 		MaxRemoteVolume: MaxRemoteVolume,
 		Streaming:       ep.streamer.IsStreaming(),
 	}
@@ -643,13 +863,17 @@ func (ep *Endpoint) Stop() {
 	ep.streamer.Stop()
 }
 
-func (ep *Endpoint) transportInfo() (*dbus.Conn, dbus.ObjectPath, int, int, int, error) {
+func (ep *Endpoint) transportInfo() (*dbus.Conn, dbus.ObjectPath, string, int, int, int, int, error) {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 	if ep.conn == nil || ep.transportPath == "" {
-		return nil, "", 0, 0, 0, fmt.Errorf("no A2DP audio device connected")
+		return nil, "", "", 0, 0, 0, 0, fmt.Errorf("no A2DP audio device connected")
 	}
-	return ep.conn, ep.transportPath, ep.sampleRate, ep.maxBitpool, ep.volume, nil
+	codec := ep.codec
+	if codec == "" {
+		codec = "sbc"
+	}
+	return ep.conn, ep.transportPath, codec, ep.sampleRate, ep.maxBitpool, ep.maxBitrate, ep.volume, nil
 }
 
 // streamVolumeGain returns the PCM gain for ffmpeg:

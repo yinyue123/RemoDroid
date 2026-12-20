@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +29,15 @@ type LoadInfo struct {
 	Stalled   bool   `json:"stalled"`
 }
 
+type AudioSpec struct {
+	Codec       string `json:"codec,omitempty"`        // "aac", "sbc", "opus"
+	SampleRate  int    `json:"sample_rate,omitempty"`  // e.g. 48000
+	Bitrate     int    `json:"bitrate,omitempty"`      // bps, e.g. 256000
+	QualityMode string `json:"quality_mode,omitempty"` // "auto", "high", "balanced", "stable"
+	QualityTier int    `json:"quality_tier"`           // 0=high, 1=balanced, 2=stable
+	LinkQuality int    `json:"link_quality"`           // BT LQ 0..255 (-1 if N/A)
+}
+
 type DeviceInfo struct {
 	ID              string `json:"id"`
 	Name            string `json:"name"`
@@ -41,6 +51,12 @@ type DeviceInfo struct {
 	BTConnected     bool   `json:"bt_connected"`
 	A2DPReady       bool   `json:"a2dp_ready"`
 	NetMode         string `json:"net_mode,omitempty"`
+	Codec           string `json:"codec,omitempty"`
+	SampleRate      int    `json:"sample_rate,omitempty"`
+	Bitrate         int    `json:"bitrate,omitempty"`
+	QualityMode     string `json:"quality_mode,omitempty"`
+	QualityTier     int    `json:"quality_tier"`
+	LinkQuality     int    `json:"link_quality"`
 	LoadPct         int    `json:"load_pct"`
 	LoadBPS         int64  `json:"load_bps"`
 	Buffering       bool   `json:"buffering"`
@@ -56,6 +72,8 @@ type StateSnapshot struct {
 	Position        int          `json:"position"`
 	Volume          int          `json:"volume"`
 	MaxRemoteVolume int          `json:"max_remote_volume"`
+	QualityMode     string       `json:"quality_mode"`
+	Audio           *AudioSpec   `json:"audio,omitempty"`
 	Load            *LoadInfo    `json:"load,omitempty"`
 	Devices         []DeviceInfo `json:"devices"`
 }
@@ -88,6 +106,7 @@ func (c *webClient) sendJSON(v any) error {
 type persistedState struct {
 	PreferredTarget string      `json:"preferred_target"`
 	Volume          int         `json:"volume"`
+	QualityMode     string      `json:"quality_mode,omitempty"`
 	Queue           []ytm.Track `json:"queue,omitempty"`
 	Index           int         `json:"index"`
 	Position        int         `json:"position"`
@@ -107,10 +126,20 @@ type Hub struct {
 	lastSavedPos    int
 	consecSkips     int
 	volume          int
+	qualityMode     string
 
 	devices    map[string]*deviceConn
 	webClients map[*webClient]bool
 	serverLoad map[string]cache.DownloadProgress
+}
+
+func normalizeQualityMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "high", "balanced", "stable":
+		return strings.ToLower(strings.TrimSpace(mode))
+	default:
+		return "auto"
+	}
 }
 
 func NewHub(cacheMgr *cache.Manager, stateFile string) *Hub {
@@ -123,6 +152,7 @@ func NewHub(cacheMgr *cache.Manager, stateFile string) *Hub {
 		index:           -1,
 		status:          "idle",
 		volume:          30,
+		qualityMode:     "auto",
 		devices:         map[string]*deviceConn{},
 		webClients:      map[*webClient]bool{},
 		serverLoad:      map[string]cache.DownloadProgress{},
@@ -166,6 +196,7 @@ func (h *Hub) loadState() {
 	if ps.Volume >= 0 && ps.Volume <= 100 {
 		h.volume = ps.Volume
 	}
+	h.qualityMode = normalizeQualityMode(ps.QualityMode)
 	if len(ps.Queue) > 0 {
 		h.queue = ps.Queue
 		if ps.Index >= 0 && ps.Index < len(h.queue) {
@@ -188,6 +219,7 @@ func (h *Hub) saveStateLocked() {
 	ps := persistedState{
 		PreferredTarget: h.preferredTarget,
 		Volume:          h.volume,
+		QualityMode:     h.qualityMode,
 		Queue:           h.queue,
 		Index:           h.index,
 		Position:        h.position,
@@ -270,6 +302,23 @@ func (h *Hub) snapshotLocked() StateSnapshot {
 			}
 		}
 	}
+	var audioSpec *AudioSpec
+	if h.target != "web" {
+		if dc, ok := h.devices[h.target]; ok && (dc.info.SampleRate > 0 || dc.info.Codec != "") {
+			qMode := dc.info.QualityMode
+			if qMode == "" {
+				qMode = h.qualityMode
+			}
+			audioSpec = &AudioSpec{
+				Codec:       dc.info.Codec,
+				SampleRate:  dc.info.SampleRate,
+				Bitrate:     dc.info.Bitrate,
+				QualityMode: qMode,
+				QualityTier: dc.info.QualityTier,
+				LinkQuality: dc.info.LinkQuality,
+			}
+		}
+	}
 	return StateSnapshot{
 		Target:          h.target,
 		Queue:           q,
@@ -278,6 +327,8 @@ func (h *Hub) snapshotLocked() StateSnapshot {
 		Position:        h.position,
 		Volume:          h.volume,
 		MaxRemoteVolume: maxVol,
+		QualityMode:     h.qualityMode,
+		Audio:           audioSpec,
 		Load:            load,
 		Devices:         devs,
 	}
@@ -329,6 +380,8 @@ func (h *Hub) RegisterDevice(id, name string, ws *websocket.Conn) {
 			Volume:          0,
 			VolumeKnown:     false,
 			MaxRemoteVolume: MaxRemoteDeviceVolume,
+			QualityMode:     "auto",
+			LinkQuality:     -1,
 			LoadPct:         -1,
 			LastSeen:        time.Now().Unix(),
 		},
@@ -344,8 +397,12 @@ func (h *Hub) RegisterDevice(id, name string, ws *websocket.Conn) {
 	if h.preferredTarget == id {
 		h.target = id
 	}
+	savedQuality := h.qualityMode
 	h.broadcastLocked()
 	h.mu.Unlock()
+	if savedQuality != "" && savedQuality != "auto" {
+		go dc.sendJSON(map[string]any{"type": "set_quality", "quality": savedQuality})
+	}
 	log.Printf("hub: device connected id=%s name=%s (target=%s preferred=%s)", id, name, h.target, h.preferredTarget)
 
 	defer func() {
@@ -385,6 +442,12 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		BTConnected     bool   `json:"bt_connected"`
 		A2DPReady       bool   `json:"a2dp_ready"`
 		NetMode         string `json:"net_mode"`
+		Codec           string `json:"codec"`
+		SampleRate      int    `json:"sample_rate"`
+		Bitrate         int    `json:"bitrate"`
+		QualityMode     string `json:"quality_mode"`
+		QualityTier     int    `json:"quality_tier"`
+		LinkQuality     *int   `json:"link_quality"`
 		LoadPct         *int   `json:"load_pct"`
 		LoadBPS         int64  `json:"load_bps"`
 		Buffering       bool   `json:"buffering"`
@@ -436,6 +499,24 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		dc.info.BTConnected = msg.BTConnected
 		dc.info.A2DPReady = msg.A2DPReady
 		dc.info.NetMode = msg.NetMode
+		if msg.Codec != "" {
+			dc.info.Codec = msg.Codec
+		}
+		if msg.SampleRate > 0 {
+			dc.info.SampleRate = msg.SampleRate
+		}
+		if msg.Bitrate > 0 {
+			dc.info.Bitrate = msg.Bitrate
+		}
+		if msg.QualityMode != "" {
+			dc.info.QualityMode = normalizeQualityMode(msg.QualityMode)
+		}
+		dc.info.QualityTier = msg.QualityTier
+		if msg.LinkQuality != nil {
+			dc.info.LinkQuality = *msg.LinkQuality
+		} else {
+			dc.info.LinkQuality = -1
+		}
 		if msg.LoadPct != nil {
 			dc.info.LoadPct = *msg.LoadPct
 		} else {
@@ -754,4 +835,25 @@ func (h *Hub) Command(action string, value int) {
 
 	h.broadcastLocked()
 	h.mu.Unlock()
+}
+
+// SetQualityMode sets the audio quality policy ("auto", "high", "balanced", "stable")
+// and forwards it to the active remote playback device if connected.
+func (h *Hub) SetQualityMode(mode string) {
+	norm := normalizeQualityMode(mode)
+	h.mu.Lock()
+	h.qualityMode = norm
+	h.saveStateLocked()
+	var dc *deviceConn
+	if h.target != "web" {
+		dc = h.devices[h.target]
+		if dc != nil {
+			dc.info.QualityMode = norm
+		}
+	}
+	h.broadcastLocked()
+	h.mu.Unlock()
+	if dc != nil {
+		go dc.sendJSON(map[string]any{"type": "set_quality", "quality": norm})
+	}
 }

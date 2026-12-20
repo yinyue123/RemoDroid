@@ -1,4 +1,4 @@
-const CACHE_NAME = 'hqnode-shell-v13';
+const CACHE_NAME = 'hqnode-shell-v14';
 const SHELL_URLS = ['/', '/manifest.webmanifest', '/icon-180.png', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', event => {

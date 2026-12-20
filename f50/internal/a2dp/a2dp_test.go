@@ -192,3 +192,42 @@ func TestStreamerLoadStateAndBufferedReader(t *testing.T) {
 		t.Fatalf("unexpected EOF load state: %+v", st)
 	}
 }
+
+func TestSelectAACConfigurationAndLOASFrame(t *testing.T) {
+	ep := &Endpoint{}
+	// Simulate Tesla Model Y sep2 caps: MPEG-2/4 AAC LC/LTP/Scalable (0xF0), 44.1k (0x01), 48k+1ch+2ch (0x8C), VBR+256000 (0x83, 0xE8, 0x00)
+	teslaCaps := []byte{0xF0, 0x01, 0x8C, 0x83, 0xE8, 0x00}
+	sel, derr := ep.selectAACConfiguration(teslaCaps)
+	if derr != nil {
+		t.Fatalf("selectAACConfiguration error: %v", derr)
+	}
+	want := []byte{0x80, 0x00, 0x84, 0x83, 0xE8, 0x00} // MPEG-2 AAC LC, 48 kHz, Stereo, VBR=1, 256000 bps
+	if !bytes.Equal(sel, want) {
+		t.Fatalf("selectAACConfiguration = %x, want %x", sel, want)
+	}
+
+	// Verify LOAS frame parsing with stray leading bytes
+	payload := []byte{0x20, 0x00, 0x11, 0x90, 0xDE, 0xAD}
+	loas := append([]byte{0x00, 0xFF, 0x56, 0xE0, byte(len(payload))}, payload...)
+	elem, err := readLOASFrame(bufio.NewReader(bytes.NewReader(loas)))
+	if err != nil {
+		t.Fatalf("readLOASFrame failed: %v", err)
+	}
+	if !bytes.Equal(elem, payload) {
+		t.Fatalf("readLOASFrame = %x, want %x", elem, payload)
+	}
+
+	// Verify AAC bitrate profiles stay <= negotiated max
+	if got := aacProfileForTier(256000, 0); got != 256000 {
+		t.Fatalf("aac tier 0 = %d, want 256000", got)
+	}
+	if got := aacProfileForTier(256000, 1); got != 192000 {
+		t.Fatalf("aac tier 1 = %d, want 192000", got)
+	}
+	if got := aacProfileForTier(256000, 2); got != 128000 {
+		t.Fatalf("aac tier 2 = %d, want 128000", got)
+	}
+	if got := aacProfileForTier(160000, 0); got != 160000 {
+		t.Fatalf("aac capped tier 0 = %d, want 160000", got)
+	}
+}

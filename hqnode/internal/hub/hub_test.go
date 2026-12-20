@@ -124,10 +124,23 @@ func TestHubRemoteVolumeSyncAndSafetyCap(t *testing.T) {
 		t.Fatalf("manual car volume overwritten to %d, want 70", got)
 	}
 
-	// 7. Web UI lowers volume to 35% (<=50%) -> allowed and forwarded.
+	// 7. Web UI lowers volume to 35% (<=60%) -> allowed and forwarded.
 	h.Command("volume", 35)
 	cmd = readCmd()
 	if cmd["type"] != "set_volume" || int(cmd["volume"].(float64)) != 35 {
 		t.Fatalf("expected set_volume=35, got %v", cmd)
+	}
+
+	// 8. Quality mode defaults to auto and forwards manual selection to F50.
+	if got := h.Snapshot().QualityMode; got != "auto" {
+		t.Fatalf("default quality_mode = %q, want auto", got)
+	}
+	h.SetQualityMode("high")
+	cmd = readCmd()
+	if cmd["type"] != "set_quality" || cmd["quality"] != "high" {
+		t.Fatalf("expected set_quality=high, got %v", cmd)
+	}
+	if got := h.Snapshot().QualityMode; got != "high" {
+		t.Fatalf("updated quality_mode = %q, want high", got)
 	}
 }
