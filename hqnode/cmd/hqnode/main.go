@@ -93,6 +93,7 @@ func main() {
 	geminiMgr.SetDialContext(netMgr.DialContext)
 	imgProxy := newImageProxy(filepath.Join(cacheDir, "img"), netMgr.DialContext)
 	videoProxy := newVideoStreamProxy(
+		filepath.Join(cacheDir, "video"),
 		ytmClient.CookiesPath,
 		netMgr.ProxyEnv,
 		func() string { return netMgr.Status().ActiveOutbound },
