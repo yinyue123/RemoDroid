@@ -23,32 +23,33 @@ import (
 )
 
 const (
-	// 480p video-only H.264 MP4 (~300-350 kbps, ~8-12 MB per 4-min MV): remuxed with -c copy +faststart
-	// into standard ftypisom MP4 for native iOS Safari / Tesla / Chrome Range playback.
-	videoFormat480Selector = "bestvideo[ext=mp4][vcodec^=avc1][height<=480]/best[ext=mp4][vcodec^=avc1][protocol=https][height<=480]/18/best[ext=mp4][protocol=https]"
-	// Direct progressive fallback for long (>25 MB) videos so they start instantly without full download.
-	videoFormatProgressiveFallback = "best[ext=mp4][vcodec^=avc1][protocol=https][height<=480]/18/best[ext=mp4][protocol=https]/best[ext=mp4]"
-	videoCacheMaxTTL               = 2 * time.Hour
-	videoRemuxMaxBytes             = 25 * 1024 * 1024
-	videoDiskCacheMaxBytes         = 512 * 1024 * 1024
+	videoCacheMaxTTL       = 2 * time.Hour
+	videoInlineRemuxMax    = 4 * 1024 * 1024  // <= 4 MB: fast inline 480p remux (~1-2s)
+	videoPrefetchRemuxMax  = 25 * 1024 * 1024 // <= 25 MB: background 480p faststart prefetch
+	videoDiskCacheMaxBytes = 512 * 1024 * 1024
 )
 
-type videoStreamEntry struct {
+type videoFormatSpec struct {
 	URL         string
 	ContentType string
 	Headers     map[string]string
-	ExpiresAt   time.Time
-	IfaceKey    string
 	Filesize    int64
 	Height      int
 	FormatID    string
 	VideoOnly   bool
 }
 
+type videoResolvedSet struct {
+	Best480     *videoFormatSpec // 480p video-only H.264 MP4 (e.g. itag 135) for faststart remux
+	Progressive *videoFormatSpec // progressive non-DASH MP4 (e.g. itag 18) for instant Range streaming
+	ExpiresAt   time.Time
+	IfaceKey    string
+}
+
 type videoResolveFlight struct {
-	done  chan struct{}
-	entry *videoStreamEntry
-	err   error
+	done chan struct{}
+	res  *videoResolvedSet
+	err  error
 }
 
 type videoCacheFlight struct {
@@ -65,10 +66,10 @@ type videoStreamProxy struct {
 	envWrapper  func([]string) []string
 	activeIface func() string
 	client      *http.Client
-	resolveFn   func(ctx context.Context, videoID, selector, ifaceKey string) (*videoStreamEntry, error)
+	resolveFn   func(ctx context.Context, videoID, ifaceKey string) (*videoResolvedSet, error)
 
 	mu            sync.Mutex
-	cache         map[string]*videoStreamEntry
+	cache         map[string]*videoResolvedSet
 	inFlight      map[string]*videoResolveFlight
 	cacheInFlight map[string]*videoCacheFlight
 }
@@ -82,7 +83,6 @@ func newVideoStreamProxy(
 ) *videoStreamProxy {
 	if cacheDir != "" {
 		_ = os.MkdirAll(cacheDir, 0755)
-		// Clean up any leftover temp files from previous runs.
 		if entries, err := os.ReadDir(cacheDir); err == nil {
 			for _, e := range entries {
 				if strings.HasPrefix(e.Name(), ".tmp_") {
@@ -122,7 +122,7 @@ func newVideoStreamProxy(
 				return nil
 			},
 		},
-		cache:         map[string]*videoStreamEntry{},
+		cache:         map[string]*videoResolvedSet{},
 		inFlight:      map[string]*videoResolveFlight{},
 		cacheInFlight: map[string]*videoCacheFlight{},
 	}
@@ -137,9 +137,9 @@ func (p *videoStreamProxy) currentIfaceKey() string {
 	return ""
 }
 
-func (p *videoStreamProxy) invalidate(cacheKey string) {
+func (p *videoStreamProxy) invalidate(videoID string) {
 	p.mu.Lock()
-	delete(p.cache, cacheKey)
+	delete(p.cache, videoID)
 	p.mu.Unlock()
 }
 
@@ -200,7 +200,41 @@ func (p *videoStreamProxy) evictVideoCacheLRU() {
 	}
 }
 
-func (p *videoStreamProxy) ensureRemuxedFile(ctx context.Context, videoID string, ent *videoStreamEntry) (string, error) {
+func (p *videoStreamProxy) downloadRangeChunk(ctx context.Context, ent *videoFormatSpec, start, end int64) ([]byte, error) {
+	var lastErr error
+	for try := 0; try < 2; try++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ent.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range ent.Headers {
+			if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Accept-Encoding") {
+				continue
+			}
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		resp, err := p.client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, (end-start+1)+1024))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("upstream chunk HTTP %d", resp.StatusCode)
+			continue
+		}
+		return data, nil
+	}
+	return nil, lastErr
+}
+
+func (p *videoStreamProxy) ensureRemuxedFile(ctx context.Context, videoID string, ent *videoFormatSpec) (string, error) {
 	if fp := p.findCachedFile(videoID); fp != "" {
 		return fp, nil
 	}
@@ -241,41 +275,7 @@ func (p *videoStreamProxy) ensureRemuxedFile(ctx context.Context, videoID string
 	}
 }
 
-func (p *videoStreamProxy) downloadRangeChunk(ctx context.Context, ent *videoStreamEntry, start, end int64) ([]byte, error) {
-	var lastErr error
-	for try := 0; try < 2; try++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ent.URL, nil)
-		if err != nil {
-			return nil, err
-		}
-		for k, v := range ent.Headers {
-			if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Accept-Encoding") {
-				continue
-			}
-			req.Header.Set(k, v)
-		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-		resp, err := p.client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, (end-start+1)+1024))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("upstream chunk HTTP %d", resp.StatusCode)
-			continue
-		}
-		return data, nil
-	}
-	return nil, lastErr
-}
-
-func (p *videoStreamProxy) downloadAndRemux(ctx context.Context, videoID string, ent *videoStreamEntry) (string, error) {
+func (p *videoStreamProxy) downloadAndRemux(ctx context.Context, videoID string, ent *videoFormatSpec) (string, error) {
 	if err := os.MkdirAll(p.cacheDir, 0755); err != nil {
 		return "", err
 	}
@@ -285,18 +285,17 @@ func (p *videoStreamProxy) downloadAndRemux(ctx context.Context, videoID string,
 	defer os.Remove(rawPath)
 	defer os.Remove(outTmp)
 
+	totalSize := ent.Filesize
+	if totalSize <= 0 || totalSize > videoPrefetchRemuxMax {
+		return "", fmt.Errorf("video size %d outside remux bounds", totalSize)
+	}
+
 	rf, err := os.Create(rawPath)
 	if err != nil {
 		return "", err
 	}
 
-	totalSize := ent.Filesize
-	if totalSize > videoRemuxMaxBytes {
-		_ = rf.Close()
-		return "", fmt.Errorf("video exceeds remux limit (%d bytes)", totalSize)
-	}
-
-	// Download in parallel 2MB Range chunks (avoids YouTube's single-GET throttle on mp4_dash).
+	// Parallel 2MB Range chunks bypass YouTube's single-GET throttle on mp4_dash.
 	const chunkSize int64 = 2 * 1024 * 1024
 	const workers = 4
 	type chunkJob struct {
@@ -388,83 +387,79 @@ func (p *videoStreamProxy) downloadAndRemux(ctx context.Context, videoID string,
 	if err := os.Rename(outTmp, finalPath); err != nil {
 		return "", err
 	}
-	log.Printf("video: cached faststart 480p mp4 for %s (%.2f MB, format=%s %dp)",
-		videoID, float64(totalSize)/(1024*1024), ent.FormatID, ent.Height)
+	log.Printf("video: cached faststart %dp mp4 for %s (%.2f MB, format=%s)",
+		ent.Height, videoID, float64(totalSize)/(1024*1024), ent.FormatID)
 	return finalPath, nil
 }
 
-func (p *videoStreamProxy) getOrResolve(ctx context.Context, videoID, selector string) (*videoStreamEntry, error) {
+func (p *videoStreamProxy) getOrResolve(ctx context.Context, videoID string) (*videoResolvedSet, error) {
 	ifaceKey := p.currentIfaceKey()
-	cacheKey := videoID + "|" + selector
 	now := time.Now()
 
 	p.mu.Lock()
-	if ent, ok := p.cache[cacheKey]; ok && ent.IfaceKey == ifaceKey && now.Before(ent.ExpiresAt) {
+	if res, ok := p.cache[videoID]; ok && res.IfaceKey == ifaceKey && now.Before(res.ExpiresAt) {
 		p.mu.Unlock()
-		return ent, nil
+		return res, nil
 	}
-	if fl, ok := p.inFlight[cacheKey]; ok {
+	if fl, ok := p.inFlight[videoID]; ok {
 		p.mu.Unlock()
 		select {
 		case <-fl.done:
-			return fl.entry, fl.err
+			return fl.res, fl.err
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
 	fl := &videoResolveFlight{done: make(chan struct{})}
-	p.inFlight[cacheKey] = fl
+	p.inFlight[videoID] = fl
 	p.mu.Unlock()
 
 	go func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
-		ent, err := p.resolveFn(rctx, videoID, selector, ifaceKey)
-		fl.entry = ent
+		res, err := p.resolveFn(rctx, videoID, ifaceKey)
+		fl.res = res
 		fl.err = err
 		p.mu.Lock()
-		if err == nil && ent != nil {
-			p.cache[cacheKey] = ent
+		if err == nil && res != nil {
+			p.cache[videoID] = res
 		}
-		delete(p.inFlight, cacheKey)
+		delete(p.inFlight, videoID)
 		p.mu.Unlock()
 		close(fl.done)
 	}()
 
 	select {
 	case <-fl.done:
-		return fl.entry, fl.err
+		return fl.res, fl.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
-func (p *videoStreamProxy) resolveViaYTDLP(ctx context.Context, videoID, selector, ifaceKey string) (*videoStreamEntry, error) {
-	// Try without cookies first (avoids YouTube web-cookie PO-token format restrictions);
-	// fall back to cookies if needed (e.g. age-restricted or private videos).
-	ent, err := p.resolveViaYTDLPAttempt(ctx, videoID, selector, ifaceKey, false)
+func (p *videoStreamProxy) resolveViaYTDLP(ctx context.Context, videoID, ifaceKey string) (*videoResolvedSet, error) {
+	res, err := p.resolveViaYTDLPAttempt(ctx, videoID, ifaceKey, false)
 	if err == nil {
-		return ent, nil
+		return res, nil
 	}
 	if p.cookiesPath != "" {
 		if info, statErr := os.Stat(p.cookiesPath); statErr == nil && info.Size() > 0 {
 			log.Printf("video: anonymous resolve %s failed (%v); retrying with cookies", videoID, err)
-			if ent2, err2 := p.resolveViaYTDLPAttempt(ctx, videoID, selector, ifaceKey, true); err2 == nil {
-				return ent2, nil
+			if res2, err2 := p.resolveViaYTDLPAttempt(ctx, videoID, ifaceKey, true); err2 == nil {
+				return res2, nil
 			}
 		}
 	}
 	return nil, err
 }
 
-func (p *videoStreamProxy) resolveViaYTDLPAttempt(ctx context.Context, videoID, selector, ifaceKey string, useCookies bool) (*videoStreamEntry, error) {
+func (p *videoStreamProxy) resolveViaYTDLPAttempt(ctx context.Context, videoID, ifaceKey string, useCookies bool) (*videoResolvedSet, error) {
 	args := []string{
 		"--js-runtimes", "node",
-		"--remote-components", "ejs:github",
 		"-j",
 		"--no-playlist",
 		"--no-warnings",
-		"-f", selector,
+		"--extractor-args", "youtube:skip=hls,translated_subs",
 	}
 	if useCookies && p.cookiesPath != "" {
 		args = append([]string{"--cookies", p.cookiesPath}, args...)
@@ -486,38 +481,77 @@ func (p *videoStreamProxy) resolveViaYTDLPAttempt(ctx context.Context, videoID, 
 		return nil, fmt.Errorf("yt-dlp video resolve failed: %s", msg)
 	}
 
-	var meta struct {
+	type ytdlpFmt struct {
 		URL            string            `json:"url"`
 		Ext            string            `json:"ext"`
 		FormatID       string            `json:"format_id"`
-		Height         int               `json:"height"`
+		Protocol       string            `json:"protocol"`
+		Vcodec         string            `json:"vcodec"`
 		Acodec         string            `json:"acodec"`
+		Height         int               `json:"height"`
 		Filesize       int64             `json:"filesize"`
 		FilesizeApprox int64             `json:"filesize_approx"`
 		HTTPHeaders    map[string]string `json:"http_headers"`
 	}
+	var meta struct {
+		Formats []ytdlpFmt `json:"formats"`
+	}
 	if err := json.Unmarshal(stdout.Bytes(), &meta); err != nil {
 		return nil, fmt.Errorf("parse yt-dlp video json: %w", err)
 	}
-	if strings.TrimSpace(meta.URL) == "" {
-		return nil, fmt.Errorf("no direct video stream url returned")
+
+	var best480 *videoFormatSpec
+	var prog *videoFormatSpec
+	for _, f := range meta.Formats {
+		if strings.TrimSpace(f.URL) == "" || strings.ToLower(f.Ext) != "mp4" {
+			continue
+		}
+		if f.Protocol != "" && f.Protocol != "https" && f.Protocol != "http" {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(f.Vcodec), "avc1") {
+			continue
+		}
+		if f.Height <= 0 || f.Height > 480 {
+			continue
+		}
+		sz := f.Filesize
+		if sz <= 0 {
+			sz = f.FilesizeApprox
+		}
+		videoOnly := strings.EqualFold(strings.TrimSpace(f.Acodec), "none") || f.Acodec == ""
+		spec := &videoFormatSpec{
+			URL:         f.URL,
+			ContentType: "video/mp4",
+			Headers:     f.HTTPHeaders,
+			Filesize:    sz,
+			Height:      f.Height,
+			FormatID:    f.FormatID,
+			VideoOnly:   videoOnly,
+		}
+		if videoOnly {
+			if best480 == nil || spec.Height > best480.Height || (spec.Height == best480.Height && spec.Filesize > 0 && (best480.Filesize == 0 || spec.Filesize < best480.Filesize)) {
+				best480 = spec
+			}
+		} else {
+			if prog == nil || spec.Height > prog.Height {
+				prog = spec
+			}
+		}
 	}
 
-	ct := "video/mp4"
-	switch strings.ToLower(meta.Ext) {
-	case "webm":
-		ct = "video/webm"
-	case "mp4", "m4v":
-		ct = "video/mp4"
+	if best480 == nil && prog == nil {
+		return nil, fmt.Errorf("no playable <=480p H.264 mp4 format available")
 	}
 
-	fsize := meta.Filesize
-	if fsize <= 0 {
-		fsize = meta.FilesizeApprox
+	refURL := ""
+	if prog != nil {
+		refURL = prog.URL
+	} else {
+		refURL = best480.URL
 	}
-
 	exp := time.Now().Add(videoCacheMaxTTL)
-	if parsed, err := url.Parse(meta.URL); err == nil {
+	if parsed, err := url.Parse(refURL); err == nil {
 		if expStr := parsed.Query().Get("expire"); expStr != "" {
 			if sec, err := strconv.ParseInt(expStr, 10, 64); err == nil && sec > 0 {
 				t := time.Unix(sec, 0).Add(-10 * time.Minute)
@@ -528,20 +562,25 @@ func (p *videoStreamProxy) resolveViaYTDLPAttempt(ctx context.Context, videoID, 
 		}
 	}
 
-	videoOnly := strings.EqualFold(strings.TrimSpace(meta.Acodec), "none")
-	log.Printf("video: resolved stream for %s (format=%s %dp ext=%s video_only=%v size=%.2fMB iface=%q)",
-		videoID, meta.FormatID, meta.Height, meta.Ext, videoOnly, float64(fsize)/(1024*1024), ifaceKey)
-	return &videoStreamEntry{
-		URL:         meta.URL,
-		ContentType: ct,
-		Headers:     meta.HTTPHeaders,
+	log.Printf("video: resolved %s (480p=%v, prog=%v, iface=%q)",
+		videoID,
+		formatSummary(best480),
+		formatSummary(prog),
+		ifaceKey,
+	)
+	return &videoResolvedSet{
+		Best480:     best480,
+		Progressive: prog,
 		ExpiresAt:   exp,
 		IfaceKey:    ifaceKey,
-		Filesize:    fsize,
-		Height:      meta.Height,
-		FormatID:    meta.FormatID,
-		VideoOnly:   videoOnly,
 	}, nil
+}
+
+func formatSummary(s *videoFormatSpec) string {
+	if s == nil {
+		return "none"
+	}
+	return fmt.Sprintf("%s/%dp/%.2fMB", s.FormatID, s.Height, float64(s.Filesize)/(1024*1024))
 }
 
 func serveLocalMP4(w http.ResponseWriter, r *http.Request, fp string) {
@@ -561,6 +600,34 @@ func serveLocalMP4(w http.ResponseWriter, r *http.Request, fp string) {
 	http.ServeContent(w, r, filepath.Base(fp), info.ModTime(), f)
 }
 
+// ServePrefetch warms the next track's 480p faststart MP4 cache in the background (only called when Video is ON).
+func (p *videoStreamProxy) ServePrefetch(w http.ResponseWriter, r *http.Request) {
+	vid := strings.TrimPrefix(r.URL.Path, "/api/video/prefetch/")
+	vid = strings.TrimSpace(strings.Split(vid, "/")[0])
+	if !ytm.ValidVideoID(vid) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid video id"})
+		return
+	}
+	if p.findCachedFile(vid) != "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cached": true})
+		return
+	}
+	go func(id string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		res, err := p.getOrResolve(ctx, id)
+		if err != nil || res == nil || res.Best480 == nil {
+			return
+		}
+		if p.cacheDir != "" && res.Best480.Filesize > 0 && res.Best480.Filesize <= videoPrefetchRemuxMax {
+			if _, err := p.ensureRemuxedFile(ctx, id, res.Best480); err != nil {
+				log.Printf("video: prefetch 480p %s failed: %v", id, err)
+			}
+		}
+	}(vid)
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "prefetching": true})
+}
+
 func (p *videoStreamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -573,16 +640,14 @@ func (p *videoStreamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fast path: already remuxed to local faststart 480p MP4 cache.
+	// Fast path: 480p faststart MP4 already cached on disk (0ms external wait!).
 	if fp := p.findCachedFile(vid); fp != "" {
 		serveLocalMP4(w, r, fp)
 		return
 	}
 
-	selector := videoFormat480Selector
 	for attempt := 0; attempt < 2; attempt++ {
-		cacheKey := vid + "|" + selector
-		ent, err := p.getOrResolve(r.Context(), vid, selector)
+		res, err := p.getOrResolve(r.Context(), vid)
 		if err != nil {
 			if r.Context().Err() != nil {
 				return
@@ -591,25 +656,29 @@ func (p *videoStreamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Video-only DASH MP4 (e.g. 480p itag 135) is ftypdash which iOS Safari rejects natively.
-		// For normal MVs (<=25 MB), download & zero-CPU remux (-c copy +faststart) into standard MP4 cache.
-		// For very long videos (>25 MB), fall back to direct Range-proxied progressive MP4 (itag 18).
-		if ent.VideoOnly {
-			if p.cacheDir != "" && ent.Filesize > 0 && ent.Filesize <= videoRemuxMaxBytes {
-				fp, remuxErr := p.ensureRemuxedFile(r.Context(), vid, ent)
-				if remuxErr == nil {
-					serveLocalMP4(w, r, fp)
-					return
-				}
-				if r.Context().Err() != nil {
-					return
-				}
-				log.Printf("video: 480p remux %s failed (%v); falling back to progressive stream", vid, remuxErr)
+		// Small MV (<= 4 MB) or no progressive fallback: inline fast 480p remux (~1-2s).
+		if res.Best480 != nil && p.cacheDir != "" && res.Best480.Filesize > 0 &&
+			(res.Best480.Filesize <= videoInlineRemuxMax || (res.Progressive == nil && res.Best480.Filesize <= videoPrefetchRemuxMax)) {
+			fp, remuxErr := p.ensureRemuxedFile(r.Context(), vid, res.Best480)
+			if remuxErr == nil {
+				serveLocalMP4(w, r, fp)
+				return
 			}
-			if selector != videoFormatProgressiveFallback {
-				selector = videoFormatProgressiveFallback
-				continue
+			if r.Context().Err() != nil {
+				return
 			}
+			log.Printf("video: inline 480p remux %s failed (%v); falling back to progressive stream", vid, remuxErr)
+		}
+
+		// Instant start for larger cold-miss MVs (> 4 MB): Range-proxy progressive MP4 immediately (~0.5s first byte)
+		// without waiting 10-20s for a full-file download!
+		ent := res.Progressive
+		if ent == nil {
+			ent = res.Best480
+		}
+		if ent == nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "no playable video stream"})
+			return
 		}
 
 		req, err := http.NewRequestWithContext(r.Context(), r.Method, ent.URL, nil)
@@ -636,17 +705,16 @@ func (p *videoStreamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if attempt == 0 {
-				p.invalidate(cacheKey)
+				p.invalidate(vid)
 				continue
 			}
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}
 
-		// Expired or IP-mismatched signed YouTube URL -> refresh once and retry.
 		if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone) && attempt == 0 {
 			_ = resp.Body.Close()
-			p.invalidate(cacheKey)
+			p.invalidate(vid)
 			continue
 		}
 

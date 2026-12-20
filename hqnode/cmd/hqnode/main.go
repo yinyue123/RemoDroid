@@ -1025,7 +1025,8 @@ func main() {
 	// Proxied image endpoint for YouTube/Google thumbnails (routes via outbound interface + disk cache)
 	mux.HandleFunc("/api/img", requireAuth(imgProxy.ServeHTTP))
 
-	// On-demand Range-proxied video stream endpoint (zero bandwidth unless browser enables video)
+	// On-demand Range-proxied video stream endpoint + next-track 480p prefetch (zero bandwidth unless browser enables video)
+	mux.HandleFunc("/api/video/prefetch/", requireAuth(videoProxy.ServePrefetch))
 	mux.HandleFunc("/api/video/", requireAuth(videoProxy.ServeHTTP))
 
 	// Audio stream endpoint (supports HTTP Range for browsers and ?start=<sec> for F50 seeking)

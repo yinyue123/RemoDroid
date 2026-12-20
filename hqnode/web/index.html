@@ -965,6 +965,7 @@ let remotePosTrackID = '';
 let videoEnabled = false;
 let videoLoadedID = '';
 let videoExpanded = false;
+let lastVideoPrefetchID = '';
 let webAudioBuffering = false;
 let webAudioStalled = false;
 let webAudioBufPct = 0;
@@ -3015,6 +3016,12 @@ function syncVideoWithState(forceSeek) {
       videoEl.muted = true;
       videoEl.src = '/api/video/' + encodeURIComponent(cur.id);
       videoEl.load();
+    }
+    // Prefetch the next track's 480p video only while Video is ON so track transitions start instantly.
+    const nextTrack = (state.index >= 0 && state.queue[state.index + 1]) ? state.queue[state.index + 1] : null;
+    if (nextTrack && nextTrack.id && nextTrack.id !== lastVideoPrefetchID) {
+      lastVideoPrefetchID = nextTrack.id;
+      fetch('/api/video/prefetch/' + encodeURIComponent(nextTrack.id), { method: 'POST', credentials: 'same-origin' }).catch(() => {});
     }
     return;
   }

@@ -35,18 +35,22 @@ func TestVideoStreamProxyRangeCacheAndRefresh(t *testing.T) {
 	defer upstream.Close()
 
 	vp := newVideoStreamProxy("", "", nil, func() string { return "tun-nl-music" }, nil)
-	vp.resolveFn = func(ctx context.Context, videoID, selector, ifaceKey string) (*videoStreamEntry, error) {
+	vp.resolveFn = func(ctx context.Context, videoID, ifaceKey string) (*videoResolvedSet, error) {
 		gen := resolveCalls.Add(1)
 		genStr := "1"
 		if gen > 1 {
 			genStr = "2"
 		}
-		return &videoStreamEntry{
-			URL:         upstream.URL + "/video?gen=" + genStr,
-			ContentType: "video/mp4",
-			Headers:     map[string]string{"User-Agent": "TestAgent/1.0"},
-			ExpiresAt:   time.Now().Add(time.Hour),
-			IfaceKey:    ifaceKey,
+		return &videoResolvedSet{
+			Progressive: &videoFormatSpec{
+				URL:         upstream.URL + "/video?gen=" + genStr,
+				ContentType: "video/mp4",
+				Headers:     map[string]string{"User-Agent": "TestAgent/1.0"},
+				Height:      360,
+				FormatID:    "18",
+			},
+			ExpiresAt: time.Now().Add(time.Hour),
+			IfaceKey:  ifaceKey,
 		}, nil
 	}
 
