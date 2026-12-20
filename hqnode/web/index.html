@@ -445,6 +445,27 @@
     text-shadow: 0 0 26px rgba(255, 255, 255, 0.35), 0 2px 14px rgba(239, 68, 68, 0.28);
     background: transparent;
   }
+  .search-switch {
+    display: inline-flex; align-items: center; background: #161820;
+    border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 2px;
+    flex-shrink: 0;
+  }
+  .search-switch-btn {
+    width: 34px; height: 32px; padding: 0; border: none; border-radius: 7px;
+    background: transparent; color: var(--muted); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: background 0.18s ease, color 0.18s ease, transform 0.12s ease;
+  }
+  .search-switch-btn:hover { color: #e2e8f0; }
+  .search-switch-btn:active { transform: scale(0.94); }
+  .search-switch-btn.active {
+    background: #2b3142; color: #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  }
+  .search-switch-btn svg {
+    width: 17px; height: 17px; fill: none; stroke: currentColor;
+    stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round;
+  }
   .lyrics-source { margin-top: 28px; font-size: 12px; color: var(--muted); text-align: center; }
   .now-playing { cursor: pointer; }
 
@@ -544,10 +565,14 @@
   <section id="tab-search" style="display:none;">
     <div class="row">
       <input id="search-input" type="text" class="grow" placeholder="Search YouTube Music songs, or paste a playlist URL...">
-      <select id="search-filter">
-        <option value="songs">Songs</option>
-        <option value="videos">Videos</option>
-      </select>
+      <div id="search-filter" class="search-switch" role="radiogroup" aria-label="Search type">
+        <button type="button" class="search-switch-btn active" data-filter="songs" role="radio" aria-checked="true" title="Songs" aria-label="Songs">
+          <svg viewBox="0 0 24 24"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>
+        </button>
+        <button type="button" class="search-switch-btn" data-filter="videos" role="radio" aria-checked="false" title="Videos" aria-label="Videos">
+          <svg viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="3"/><polygon points="10 9 15.5 12 10 15" fill="currentColor" stroke="none"/></svg>
+        </button>
+      </div>
       <button id="search-btn" class="btn primary">Search</button>
     </div>
     <div id="search-results" class="track-list"></div>
@@ -1846,10 +1871,31 @@ $('seek-bar').onchange = e => {
 };
 
 // Search
+let currentSearchFilter = 'songs';
+function setSearchFilter(val, autoSearch) {
+  const next = (val === 'videos') ? 'videos' : 'songs';
+  const changed = next !== currentSearchFilter;
+  currentSearchFilter = next;
+  const sw = $('search-filter');
+  if (sw) {
+    sw.querySelectorAll('.search-switch-btn').forEach(btn => {
+      const on = btn.dataset.filter === next;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+  }
+  if (autoSearch && changed && $('search-input').value.trim()) {
+    doSearch();
+  }
+}
+document.querySelectorAll('#search-filter .search-switch-btn').forEach(btn => {
+  btn.onclick = () => setSearchFilter(btn.dataset.filter, true);
+});
+
 async function doSearch() {
   const q = $('search-input').value.trim();
   if (!q) return;
-  const flt = $('search-filter').value;
+  const flt = currentSearchFilter;
   saveViewState({ tab: 'search', q, filter: flt });
   showNotice('Searching...', false, { sticky: true });
   try {
@@ -2917,7 +2963,7 @@ function switchTab(tab, fromRestore) {
     }
   } else if (tab === 'search' && fromRestore && viewState.q) {
     $('search-input').value = viewState.q;
-    $('search-filter').value = viewState.filter || 'songs';
+    setSearchFilter(viewState.filter || 'songs', false);
     doSearch();
   } else if (tab === 'playlists') {
     if (fromRestore && viewState.lib) {
