@@ -57,7 +57,8 @@ func main() {
 	addr := flag.String("addr", envOr("HQNODE_ADDR", ":8090"), "HTTP listen address")
 	dataDir := flag.String("data", envOr("HQNODE_DATA_DIR", "/data"), "Data directory (cache & config)")
 	helperPath := flag.String("helper", envOr("HQNODE_HELPER", "/app/scripts/ytm_helper.py"), "Path to ytm_helper.py")
-	cacheMB := flag.Int("cache-mb", envInt("HQNODE_CACHE_MB", 2048), "Max audio cache size in MB")
+	cacheMB := flag.Int("cache-mb", envInt("HQNODE_CACHE_MB", 10240), "Max audio cache size in MB")
+	videoCacheMB := flag.Int("video-cache-mb", envInt("HQNODE_VIDEO_CACHE_MB", 15360), "Max video cache size in MB")
 	token := flag.String("token", envOr("HQNODE_TOKEN", ""), "Optional shared access token")
 	dnsServers := flag.String("dns", envOr("HQNODE_DNS", netcfg.DefaultDNS), "Comma-separated custom DNS servers (bypassing system DNS)")
 	outboundIface := flag.String("iface", envOr("HQNODE_IFACE", ""), "Optional outbound network interface name (e.g. tun-nl-music)")
@@ -94,6 +95,7 @@ func main() {
 	imgProxy := newImageProxy(filepath.Join(cacheDir, "img"), netMgr.DialContext)
 	videoProxy := newVideoStreamProxy(
 		filepath.Join(cacheDir, "video"),
+		*videoCacheMB,
 		ytmClient.CookiesPath,
 		netMgr.ProxyEnv,
 		func() string { return netMgr.Status().ActiveOutbound },
@@ -231,14 +233,18 @@ func main() {
 
 	mux.HandleFunc("/api/settings/status", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		files, bytes := cacheMgr.Stats()
+		vFiles, vBytes := videoProxy.Stats()
 		writeJSON(w, 200, map[string]any{
-			"has_cookies":   ytmClient.HasCookies(),
-			"ytdlp_version": ytmClient.YTDLPVersion(),
-			"cache_files":   files,
-			"cache_bytes":   bytes,
-			"cache_max_mb":  *cacheMB,
-			"auth_enabled":  *token != "",
-			"gemini":        geminiMgr.Status(),
+			"has_cookies":         ytmClient.HasCookies(),
+			"ytdlp_version":       ytmClient.YTDLPVersion(),
+			"cache_files":         files,
+			"cache_bytes":         bytes,
+			"cache_max_mb":        *cacheMB,
+			"video_cache_files":   vFiles,
+			"video_cache_bytes":   vBytes,
+			"video_cache_max_mb":  *videoCacheMB,
+			"auth_enabled":        *token != "",
+			"gemini":              geminiMgr.Status(),
 		})
 	}))
 
@@ -1096,7 +1102,7 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	log.Printf("hqnode listening on %s (data=%s, cache=%dMB, auth=%v)", *addr, *dataDir, *cacheMB, *token != "")
+	log.Printf("hqnode listening on :%s (data=%s, audio_cache=%dMB, video_cache=%dMB, auth=%v)", strings.TrimPrefix(*addr, ":"), *dataDir, *cacheMB, *videoCacheMB, *token != "")
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}

@@ -34,7 +34,7 @@ func TestVideoStreamProxyRangeCacheAndRefresh(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	vp := newVideoStreamProxy("", "", nil, func() string { return "tun-nl-music" }, nil)
+	vp := newVideoStreamProxy("", 512, "", nil, func() string { return "tun-nl-music" }, nil)
 	vp.resolveFn = func(ctx context.Context, videoID, ifaceKey string) (*videoResolvedSet, error) {
 		gen := resolveCalls.Add(1)
 		genStr := "1"

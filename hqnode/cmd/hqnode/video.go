@@ -23,10 +23,10 @@ import (
 )
 
 const (
-	videoCacheMaxTTL       = 2 * time.Hour
-	videoInlineRemuxMax    = 4 * 1024 * 1024  // <= 4 MB: fast inline 480p remux (~1-2s)
-	videoPrefetchRemuxMax  = 25 * 1024 * 1024 // <= 25 MB: background 480p faststart prefetch
-	videoDiskCacheMaxBytes = 512 * 1024 * 1024
+	videoCacheMaxTTL          = 2 * time.Hour
+	videoInlineRemuxMax       = 4 * 1024 * 1024  // <= 4 MB: fast inline 480p remux (~1-2s)
+	videoPrefetchRemuxMax     = 40 * 1024 * 1024 // <= 40 MB: background 480p faststart prefetch
+	defaultVideoDiskCacheMB   = 15360            // 15 GB default video LRU cache
 )
 
 type videoFormatSpec struct {
@@ -59,14 +59,15 @@ type videoCacheFlight struct {
 }
 
 type videoStreamProxy struct {
-	cacheDir    string
-	cookiesPath string
-	ytdlpBin    string
-	ffmpegBin   string
-	envWrapper  func([]string) []string
-	activeIface func() string
-	client      *http.Client
-	resolveFn   func(ctx context.Context, videoID, ifaceKey string) (*videoResolvedSet, error)
+	cacheDir      string
+	maxCacheBytes int64
+	cookiesPath   string
+	ytdlpBin      string
+	ffmpegBin     string
+	envWrapper    func([]string) []string
+	activeIface   func() string
+	client        *http.Client
+	resolveFn     func(ctx context.Context, videoID, ifaceKey string) (*videoResolvedSet, error)
 
 	mu            sync.Mutex
 	cache         map[string]*videoResolvedSet
@@ -76,11 +77,15 @@ type videoStreamProxy struct {
 
 func newVideoStreamProxy(
 	cacheDir string,
+	maxCacheMB int,
 	cookiesPath string,
 	envWrapper func([]string) []string,
 	activeIface func() string,
 	dialContext func(ctx context.Context, network, addr string) (net.Conn, error),
 ) *videoStreamProxy {
+	if maxCacheMB <= 0 {
+		maxCacheMB = defaultVideoDiskCacheMB
+	}
 	if cacheDir != "" {
 		_ = os.MkdirAll(cacheDir, 0755)
 		if entries, err := os.ReadDir(cacheDir); err == nil {
@@ -100,8 +105,9 @@ func newVideoStreamProxy(
 		ResponseHeaderTimeout: 20 * time.Second,
 	}
 	vp := &videoStreamProxy{
-		cacheDir:    cacheDir,
-		cookiesPath: cookiesPath,
+		cacheDir:      cacheDir,
+		maxCacheBytes: int64(maxCacheMB) * 1024 * 1024,
+		cookiesPath:   cookiesPath,
 		ytdlpBin:    "yt-dlp",
 		ffmpegBin:   "ffmpeg",
 		envWrapper:  envWrapper,
@@ -186,18 +192,38 @@ func (p *videoStreamProxy) evictVideoCacheLRU() {
 			mod:  info.ModTime(),
 		})
 	}
-	if total <= videoDiskCacheMaxBytes {
+	if total <= p.maxCacheBytes {
 		return
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].mod.Before(items[j].mod) })
 	for _, it := range items {
-		if total <= videoDiskCacheMaxBytes*4/5 {
+		if total <= p.maxCacheBytes*4/5 {
 			break
 		}
 		if os.Remove(it.path) == nil {
 			total -= it.size
 		}
 	}
+}
+
+func (p *videoStreamProxy) Stats() (files int, totalBytes int64) {
+	if p.cacheDir == "" {
+		return 0, 0
+	}
+	entries, err := os.ReadDir(p.cacheDir)
+	if err != nil {
+		return 0, 0
+	}
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".tmp_") || !strings.HasSuffix(e.Name(), ".mp4") {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			files++
+			totalBytes += info.Size()
+		}
+	}
+	return files, totalBytes
 }
 
 func (p *videoStreamProxy) downloadRangeChunk(ctx context.Context, ent *videoFormatSpec, start, end int64) ([]byte, error) {
