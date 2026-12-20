@@ -82,6 +82,14 @@ func newVideoStreamProxy(
 ) *videoStreamProxy {
 	if cacheDir != "" {
 		_ = os.MkdirAll(cacheDir, 0755)
+		// Clean up any leftover temp files from previous runs.
+		if entries, err := os.ReadDir(cacheDir); err == nil {
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".tmp_") {
+					_ = os.Remove(filepath.Join(cacheDir, e.Name()))
+				}
+			}
+		}
 	}
 	tr := &http.Transport{
 		DialContext:           dialContext,
@@ -233,6 +241,40 @@ func (p *videoStreamProxy) ensureRemuxedFile(ctx context.Context, videoID string
 	}
 }
 
+func (p *videoStreamProxy) downloadRangeChunk(ctx context.Context, ent *videoStreamEntry, start, end int64) ([]byte, error) {
+	var lastErr error
+	for try := 0; try < 2; try++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ent.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range ent.Headers {
+			if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Accept-Encoding") {
+				continue
+			}
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		resp, err := p.client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, (end-start+1)+1024))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("upstream chunk HTTP %d", resp.StatusCode)
+			continue
+		}
+		return data, nil
+	}
+	return nil, lastErr
+}
+
 func (p *videoStreamProxy) downloadAndRemux(ctx context.Context, videoID string, ent *videoStreamEntry) (string, error) {
 	if err := os.MkdirAll(p.cacheDir, 0755); err != nil {
 		return "", err
@@ -243,39 +285,87 @@ func (p *videoStreamProxy) downloadAndRemux(ctx context.Context, videoID string,
 	defer os.Remove(rawPath)
 	defer os.Remove(outTmp)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ent.URL, nil)
-	if err != nil {
-		return "", err
-	}
-	for k, v := range ent.Headers {
-		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Accept-Encoding") {
-			continue
-		}
-		req.Header.Set(k, v)
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("upstream video HTTP %d", resp.StatusCode)
-	}
-
 	rf, err := os.Create(rawPath)
 	if err != nil {
 		return "", err
 	}
-	n, copyErr := io.Copy(rf, io.LimitReader(resp.Body, videoRemuxMaxBytes+1))
+
+	totalSize := ent.Filesize
+	if totalSize > videoRemuxMaxBytes {
+		_ = rf.Close()
+		return "", fmt.Errorf("video exceeds remux limit (%d bytes)", totalSize)
+	}
+
+	// Download in parallel 2MB Range chunks (avoids YouTube's single-GET throttle on mp4_dash).
+	const chunkSize int64 = 2 * 1024 * 1024
+	const workers = 4
+	type chunkJob struct {
+		start int64
+		end   int64
+	}
+	var jobs []chunkJob
+	for off := int64(0); off < totalSize; off += chunkSize {
+		end := off + chunkSize - 1
+		if end >= totalSize {
+			end = totalSize - 1
+		}
+		jobs = append(jobs, chunkJob{start: off, end: end})
+	}
+
+	dlCtx, dlCancel := context.WithCancel(ctx)
+	defer dlCancel()
+	jobCh := make(chan chunkJob, len(jobs))
+	for _, j := range jobs {
+		jobCh <- j
+	}
+	close(jobCh)
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	nWorkers := workers
+	if len(jobs) < nWorkers {
+		nWorkers = len(jobs)
+	}
+	for i := 0; i < nWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobCh {
+				if dlCtx.Err() != nil {
+					return
+				}
+				data, err := p.downloadRangeChunk(dlCtx, ent, j.start, j.end)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+					dlCancel()
+					return
+				}
+				if _, err := rf.WriteAt(data, j.start); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+					dlCancel()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 	closeErr := rf.Close()
-	if copyErr != nil {
-		return "", copyErr
+	if firstErr != nil {
+		return "", firstErr
 	}
 	if closeErr != nil {
 		return "", closeErr
-	}
-	if n > videoRemuxMaxBytes {
-		return "", fmt.Errorf("video exceeds remux limit (%d bytes)", n)
 	}
 
 	var stderr bytes.Buffer
@@ -299,7 +389,7 @@ func (p *videoStreamProxy) downloadAndRemux(ctx context.Context, videoID string,
 		return "", err
 	}
 	log.Printf("video: cached faststart 480p mp4 for %s (%.2f MB, format=%s %dp)",
-		videoID, float64(n)/(1024*1024), ent.FormatID, ent.Height)
+		videoID, float64(totalSize)/(1024*1024), ent.FormatID, ent.Height)
 	return finalPath, nil
 }
 
