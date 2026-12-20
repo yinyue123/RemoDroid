@@ -205,19 +205,38 @@ func (s *Streamer) ActiveAudioSpec() (bitrate int, tier int, lq int) {
 }
 
 // aacProfileForTier returns target libfdk_aac bitrate (bps) for the given quality tier,
-// strictly capped at the negotiated sink maxBitrate (e.g. 256000 on Tesla Model Y).
-func aacProfileForTier(maxBitrate, tier int) int {
+// capped at both the sink's negotiated maxBitrate and the single-packet unfragmented L2CAP
+// MTU ceiling (~1.5x bit-reservoir peak factor). Tesla's A2DP AAC sink (writeMTU=668,
+// maxPayload=656) distorts if AAC frames are fragmented across multiple RTP packets;
+// 160 kbps @ 48 kHz keeps every frame <= ~630 B (zero fragmentation).
+func aacProfileForTier(sampleRate, maxBitrate, writeMTU, tier int) int {
+	if sampleRate <= 0 {
+		sampleRate = 48000
+	}
 	if maxBitrate <= 0 {
 		maxBitrate = 256000
+	}
+	if writeMTU < 256 {
+		writeMTU = 668 // standard Bluetooth 2-DH5 L2CAP MTU
 	}
 	var target int
 	switch tier {
 	case 0:
-		target = 256000 // High: transparent AAC-LC (same ceiling as iPhone -> Tesla)
+		target = 160000 // High: zero-fragmentation transparent libfdk_aac on 668B MTU
 	case 1:
-		target = 192000 // Balanced: crisp AAC-LC, ~33% less BT airtime
+		target = 144000 // Balanced: crisp & resilient under moderate RF
 	default:
-		target = 128000 // Stable: rock-solid anti-stutter under weak RF
+		target = 128000 // Stable: compact frames for heavy 2.4 GHz interference
+	}
+	// Enforce single-packet ceiling accounting for ~1.5x libfdk_aac bit-reservoir peaks.
+	maxUnfrag := int(float64(writeMTU-rtpHeaderSize) * 8.0 * float64(sampleRate) / 1024.0 / 1.50)
+	// Round down to nearest 8 kbps step.
+	maxUnfrag = (maxUnfrag / 8000) * 8000
+	if maxUnfrag < 96000 {
+		maxUnfrag = 96000
+	}
+	if target > maxUnfrag {
+		target = maxUnfrag
 	}
 	if target > maxBitrate {
 		target = maxBitrate
@@ -546,7 +565,7 @@ func (s *Streamer) PlayTestChime() error {
 	volGain := s.ep.streamVolumeGain(0.35)
 	var bitrate int
 	if codec == "aac" {
-		bitrate = aacProfileForTier(maxBitrate, 1)
+		bitrate = aacProfileForTier(sampleRate, maxBitrate, 668, 1)
 	} else {
 		_, bitrate = sbcBitrateForConfig(sampleRate, maxBitpool)
 	}
@@ -570,7 +589,7 @@ func (s *Streamer) PlayTone(kind string) error {
 	volGain := s.ep.streamVolumeGain(0.35)
 	var bitrate int
 	if codec == "aac" {
-		bitrate = aacProfileForTier(maxBitrate, 1)
+		bitrate = aacProfileForTier(sampleRate, maxBitrate, 668, 1)
 	} else {
 		_, bitrate = sbcBitrateForConfig(sampleRate, maxBitpool)
 	}
@@ -602,7 +621,7 @@ func (s *Streamer) PlayInput(input string) error {
 	volGain := s.ep.streamVolumeGain(musicHeadroom)
 	var bitrate int
 	if codec == "aac" {
-		bitrate = aacProfileForTier(maxBitrate, 0)
+		bitrate = aacProfileForTier(sampleRate, maxBitrate, 668, 0)
 	} else {
 		_, bitrate = sbcBitrateForConfig(sampleRate, maxBitpool)
 	}
@@ -672,7 +691,7 @@ func (s *Streamer) PlayHTTPStream(streamURL, bearerToken string) (bool, error) {
 	tier, lq, adaptive := s.selectQualityTier(s.ep.deviceMACAddr())
 	var bitrate, mtuCap int
 	if codec == "aac" {
-		bitrate = aacProfileForTier(maxBitrate, tier)
+		bitrate = aacProfileForTier(sampleRate, maxBitrate, 668, tier)
 		mtuCap = maxL2CAPMTU
 	} else {
 		_, bitrate, mtuCap = sbcProfileForTier(sampleRate, maxBitpool, tier)

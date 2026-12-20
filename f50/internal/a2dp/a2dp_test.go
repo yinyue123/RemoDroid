@@ -217,17 +217,20 @@ func TestSelectAACConfigurationAndLOASFrame(t *testing.T) {
 		t.Fatalf("readLOASFrame = %x, want %x", elem, payload)
 	}
 
-	// Verify AAC bitrate profiles stay <= negotiated max
-	if got := aacProfileForTier(256000, 0); got != 256000 {
-		t.Fatalf("aac tier 0 = %d, want 256000", got)
+	// Verify AAC bitrate profiles stay unfragmented on Tesla's 668B MTU and <= negotiated max
+	if got := aacProfileForTier(48000, 256000, 668, 0); got != 160000 {
+		t.Fatalf("aac 48k tier 0 = %d, want 160000", got)
 	}
-	if got := aacProfileForTier(256000, 1); got != 192000 {
-		t.Fatalf("aac tier 1 = %d, want 192000", got)
+	if got := aacProfileForTier(48000, 256000, 668, 1); got != 144000 {
+		t.Fatalf("aac 48k tier 1 = %d, want 144000", got)
 	}
-	if got := aacProfileForTier(256000, 2); got != 128000 {
-		t.Fatalf("aac tier 2 = %d, want 128000", got)
+	if got := aacProfileForTier(48000, 256000, 668, 2); got != 128000 {
+		t.Fatalf("aac 48k tier 2 = %d, want 128000", got)
 	}
-	if got := aacProfileForTier(160000, 0); got != 160000 {
-		t.Fatalf("aac capped tier 0 = %d, want 160000", got)
+	if got := aacProfileForTier(44100, 256000, 668, 0); got != 144000 {
+		t.Fatalf("aac 44.1k tier 0 = %d, want 144000", got)
+	}
+	if got := aacProfileForTier(48000, 128000, 668, 0); got != 128000 {
+		t.Fatalf("aac capped tier 0 = %d, want 128000", got)
 	}
 }
