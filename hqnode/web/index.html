@@ -427,22 +427,21 @@
     word-break: break-word; letter-spacing: 0.01em; text-align: center;
   }
   .lyric-line {
-    font-size: 18px; line-height: 1.6; color: rgba(203, 213, 225, 0.38); font-weight: 500;
-    padding: 10px 14px; margin: 4px 0; border-radius: 12px; cursor: pointer;
-    transform: scale(0.95); transform-origin: center center; will-change: transform, color;
+    font-size: 18px; line-height: 1.55; color: rgba(203, 213, 225, 0.38); font-weight: 700;
+    padding: 13px 14px; margin: 4px auto; max-width: 82%; border-radius: 12px; cursor: pointer;
+    transform: scale(0.92); transform-origin: center center; will-change: transform, color;
     transition:
-      transform 0.42s cubic-bezier(0.22, 1, 0.36, 1),
-      color 0.35s ease,
-      text-shadow 0.42s ease,
-      padding 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+      transform 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+      color 0.32s ease,
+      text-shadow 0.38s ease,
       background 0.25s ease;
   }
   .lyric-line:hover { color: rgba(241, 245, 249, 0.85); background: rgba(255,255,255,0.04); }
-  .lyric-line.near-2 { color: rgba(203, 213, 225, 0.56); transform: scale(1.04); padding: 11px 14px; }
-  .lyric-line.near-1 { color: rgba(226, 232, 240, 0.78); font-weight: 600; transform: scale(1.12); padding: 12px 14px; }
+  .lyric-line.near-2 { color: rgba(203, 213, 225, 0.56); transform: scale(1.02); }
+  .lyric-line.near-1 { color: rgba(226, 232, 240, 0.80); transform: scale(1.10); }
   .lyric-line.active {
-    color: #fff; font-weight: 800; padding: 16px 14px;
-    transform: scale(1.28);
+    color: #fff;
+    transform: scale(1.24);
     text-shadow: 0 0 26px rgba(255, 255, 255, 0.35), 0 2px 14px rgba(239, 68, 68, 0.28);
     background: transparent;
   }
@@ -475,10 +474,10 @@
     .track img { width: 42px; height: 42px; }
     .track .dur { display: none; }
     .lyrics-body { padding: 6vh 12px 45vh; }
-    .lyric-line { font-size: 16px; padding: 9px 10px; }
-    .lyric-line.near-2 { transform: scale(1.03); padding: 10px 10px; }
-    .lyric-line.near-1 { transform: scale(1.10); padding: 11px 10px; }
-    .lyric-line.active { transform: scale(1.22); padding: 14px 10px; }
+    .lyric-line { font-size: 16px; padding: 11px 10px; max-width: 84%; }
+    .lyric-line.near-2 { transform: scale(1.01); }
+    .lyric-line.near-1 { transform: scale(1.09); }
+    .lyric-line.active { transform: scale(1.20); }
   }
 </style>
 </head>
@@ -844,6 +843,7 @@ let lastActiveLyricIdx = -1;
 let userLyricsScrollAt = 0;
 let remotePosBase = 0;
 let remotePosAt = 0;
+let remotePosTrackID = '';
 let webAudioBuffering = false;
 let webAudioStalled = false;
 let webAudioBufPct = 0;
@@ -1198,8 +1198,7 @@ function syncAudioWithState() {
   }
 
   if (state.target !== 'web') {
-    remotePosBase = state.position || 0;
-    remotePosAt = Date.now();
+    syncRemoteClock(cur);
   }
   renderSeekProgress();
   renderAudioQuality();
@@ -2595,13 +2594,48 @@ $('pl-play-all').onclick = () => {
 $('queue-clear').onclick = () => api('/api/queue/clear', { method: 'POST' }).catch(() => {});
 
 // Lyrics view (Up Next | Lyrics)
+function syncRemoteClock(cur) {
+  const now = Date.now();
+  const trackID = cur ? (cur.id || '') : '';
+  const srvPos = Number(state.position) || 0;
+  const playing = state.status === 'playing';
+  const trackChanged = trackID !== remotePosTrackID;
+  remotePosTrackID = trackID;
+
+  if (!playing || trackChanged || remotePosAt <= 0) {
+    remotePosBase = srvPos;
+    remotePosAt = now;
+    return;
+  }
+
+  const est = remotePosBase + Math.min(2.5, Math.max(0, (now - remotePosAt) / 1000));
+  const diff = srvPos - est;
+  if (diff < -1.8) {
+    // Genuine backward seek (or prolonged stall)
+    remotePosBase = srvPos;
+    remotePosAt = now;
+  } else if (diff > 0.35) {
+    // Forward seek or server advanced ahead of local clock
+    remotePosBase = srvPos;
+    remotePosAt = now;
+  } else if (srvPos > remotePosBase) {
+    // Normal integer-second tick: advance anchor monotonically without ever rewinding est
+    remotePosBase = Math.max(est, srvPos);
+    remotePosAt = now;
+  }
+}
+
 function currentPlaybackPosMs() {
   if (state.target === 'web') {
     return Math.max(0, Math.floor((audio.currentTime || 0) * 1000));
   }
   let posSec = remotePosBase || 0;
   if (state.status === 'playing' && remotePosAt > 0) {
-    posSec += Math.min(3, (Date.now() - remotePosAt) / 1000);
+    const dev = (state.devices || []).find(d => d.id === state.target);
+    const stalled = !!(dev && (dev.buffering || dev.stalled));
+    if (!stalled) {
+      posSec += Math.min(2.5, Math.max(0, (Date.now() - remotePosAt) / 1000));
+    }
   }
   return Math.max(0, Math.floor(posSec * 1000));
 }
@@ -2696,6 +2730,12 @@ function updateActiveLyricLine(forceScroll) {
   for (let i = 0; i < lines.length; i++) {
     if (posMs >= (lines[i].start_ms || 0)) activeIdx = i;
     else break;
+  }
+  // Prevent sub-second clock jitter from bouncing back a line; only step backward on a real seek (>800ms).
+  if (!forceScroll && lastActiveLyricIdx >= 0 && lastActiveLyricIdx < lines.length && activeIdx < lastActiveLyricIdx) {
+    if (posMs >= (lines[lastActiveLyricIdx].start_ms || 0) - 800) {
+      activeIdx = lastActiveLyricIdx;
+    }
   }
   if (activeIdx === lastActiveLyricIdx && !forceScroll) return;
   const body = $('lyrics-body');
