@@ -192,3 +192,35 @@ func TestHandlePBAPGetAfterSetPathOCH(t *testing.T) {
 		t.Fatalf("reassembled multi-chunk body mismatch:\ngot:\n%s\nwant:\n%s", assembled.String(), string(expectedFull))
 	}
 }
+
+func TestDefaultContactsOrderWithResumeAtF(t *testing.T) {
+	want := []Contact{
+		{Handle: "1.vcf", Name: "A Home", Number: "1011"},
+		{Handle: "2.vcf", Name: "B Explore", Number: "1012"},
+		{Handle: "3.vcf", Name: "C Library", Number: "1013"},
+		{Handle: "4.vcf", Name: "D YT Home", Number: "1015"},
+		{Handle: "5.vcf", Name: "E YT List", Number: "1014"},
+		{Handle: "6.vcf", Name: "F Resume", Number: "1016"},
+		{Handle: "7.vcf", Name: "G Gemini", Number: "1003"},
+		{Handle: "8.vcf", Name: "H Cellular", Number: "1001"},
+		{Handle: "9.vcf", Name: "I Hotspot", Number: "1002"},
+		{Handle: "10.vcf", Name: "J Reconnect", Number: "1004"},
+	}
+	if len(DefaultContacts) != len(want) {
+		t.Fatalf("DefaultContacts len = %d, want %d", len(DefaultContacts), len(want))
+	}
+	for i := range want {
+		if DefaultContacts[i] != want[i] {
+			t.Fatalf("DefaultContacts[%d] = %+v, want %+v", i, DefaultContacts[i], want[i])
+		}
+	}
+	if got := sanitizeNumber(">6"); got != "1016" {
+		t.Fatalf("sanitizeNumber(>6) = %q, want 1016", got)
+	}
+	if got := sanitizeNumber(">7"); got != "1003" {
+		t.Fatalf("sanitizeNumber(>7) = %q, want 1003", got)
+	}
+	if got := sanitizeNumber(">10"); got != "1004" {
+		t.Fatalf("sanitizeNumber(>10) = %q, want 1004", got)
+	}
+}

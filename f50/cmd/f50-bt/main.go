@@ -100,7 +100,7 @@ func main() {
 				}
 			default:
 				if !hqCli.HandleDial(number) {
-					setNotice(fmt.Sprintf("Dialed %s (1001=Cellular, 1002=Hotspot, 1011-1014=Modes, 2xxx-4xxx/6xxx=Catalog, 5xxx=Track)", number))
+					setNotice(fmt.Sprintf("Dialed %s (1001=Cellular, 1002=Hotspot, 1011-1016=Modes, 2xxx-4xxx/6xxx-7xxx=Catalog, 5xxx=Track)", number))
 				}
 			}
 		},
@@ -148,6 +148,9 @@ func main() {
 		log.Printf("main: PBAP profile not yet registered after 5s; continuing startup")
 	}
 	bt = bluetooth.NewManager()
+	bt.SetAudioReadyCheck(func() bool {
+		return ep.Status().Connected
+	})
 
 	// Network watchdog: while connected to the car, auto-reconnect to the configured phone hotspot
 	// if hotspot drops or if cellular has no internet for ~30s. After 5 consecutive failed attempts,

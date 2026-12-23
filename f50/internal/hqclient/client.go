@@ -98,6 +98,8 @@ type Client struct {
 	primaryRetryInterval time.Duration
 	primaryProbeInterval time.Duration
 	backupRetryInterval  time.Duration
+	catalogCachePath     string
+	callsCachePath       string
 	stopCh               chan struct{}
 	stopOnce             sync.Once
 
@@ -118,6 +120,8 @@ func NewClient(ep *a2dp.Endpoint, pbap *phone.PBAPServer, getNetMode func() stri
 		primaryRetryInterval: defaultPrimaryRetryInterval,
 		primaryProbeInterval: defaultPrimaryProbeInterval,
 		backupRetryInterval:  defaultBackupRetryInterval,
+		catalogCachePath:     CatalogCacheFile,
+		callsCachePath:       CallsCacheFile,
 		cfg: Config{
 			DeviceID:   "f50",
 			DeviceName: "F50-Audio",
@@ -171,7 +175,10 @@ type cachedCatalog struct {
 }
 
 func (c *Client) loadCachedCatalog() {
-	b, err := os.ReadFile(CatalogCacheFile)
+	if c.catalogCachePath == "" {
+		return
+	}
+	b, err := os.ReadFile(c.catalogCachePath)
 	if err != nil {
 		return
 	}
@@ -189,17 +196,20 @@ func (c *Client) loadCachedCatalog() {
 }
 
 func (c *Client) saveCachedCatalog(m map[string]catalogEntry, contacts []phone.Contact) {
-	if len(contacts) == 0 {
+	if len(contacts) == 0 || c.catalogCachePath == "" {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(CatalogCacheFile), 0755)
+	_ = os.MkdirAll(filepath.Dir(c.catalogCachePath), 0755)
 	if b, err := json.Marshal(cachedCatalog{Map: m, Contacts: contacts}); err == nil {
-		_ = os.WriteFile(CatalogCacheFile, b, 0644)
+		_ = os.WriteFile(c.catalogCachePath, b, 0644)
 	}
 }
 
 func (c *Client) loadCachedCalls() {
-	b, err := os.ReadFile(CallsCacheFile)
+	if c.callsCachePath == "" {
+		return
+	}
+	b, err := os.ReadFile(c.callsCachePath)
 	if err != nil {
 		return
 	}
@@ -217,9 +227,12 @@ func (c *Client) loadCachedCalls() {
 }
 
 func (c *Client) saveCachedCalls(items []phone.Contact) {
-	_ = os.MkdirAll(filepath.Dir(CallsCacheFile), 0755)
+	if c.callsCachePath == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(c.callsCachePath), 0755)
 	if b, err := json.Marshal(items); err == nil {
-		_ = os.WriteFile(CallsCacheFile, b, 0644)
+		_ = os.WriteFile(c.callsCachePath, b, 0644)
 	}
 }
 
@@ -1035,15 +1048,11 @@ func (c *Client) resumePreviousQueue(cfg Config, mac, localTrackID string, local
 	// Restore previous queue into Car Calls (och.vcf) as well.
 	var callItems []phone.Contact
 	for i, t := range st.Queue {
-		if i >= 99 {
+		if i >= 998 {
 			break
 		}
-		label := fmt.Sprintf("%02d %s", i+1, t.Title)
-		if t.Artist != "" {
-			label += " - " + t.Artist
-		}
 		callItems = append(callItems, phone.Contact{
-			Name:   label,
+			Name:   formatCallTrackLabel(i, t.Title, t.Artist),
 			Number: fmt.Sprintf("%d", 5001+i),
 		})
 	}
@@ -1166,6 +1175,7 @@ func (c *Client) syncCatalogOnce(mode string) bool {
 		Albums       []catalogAlbumItem    `json:"albums"`
 		Artists      []catalogArtistItem   `json:"artists"`
 		YTPlaylists  []catalogPlaylistItem `json:"yt_playlists"`
+		ResumeGroups []catalogPlaylistItem `json:"resume_groups"`
 		PlaylistKind string                `json:"playlist_kind"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
@@ -1174,12 +1184,16 @@ func (c *Client) syncCatalogOnce(mode string) bool {
 	}
 
 	ytPls := data.YTPlaylists
+	resumeGroups := data.ResumeGroups
 	pls := data.Playlists
 	if data.PlaylistKind == "yt_playlist" || mode == "youtube" {
 		ytPls = append(ytPls, pls...)
 		pls = nil
+	} else if data.PlaylistKind == "resume_group" || mode == "resume" {
+		resumeGroups = append(resumeGroups, pls...)
+		pls = nil
 	}
-	newMap, contacts := buildStableCatalogFull(pls, data.Albums, data.Artists, ytPls, c.snapshotCatalog())
+	newMap, contacts := buildStableCatalogWithResume(pls, data.Albums, data.Artists, ytPls, resumeGroups, c.snapshotCatalog())
 
 	if len(contacts) == 0 {
 		log.Printf("hqclient: SyncCatalog returned 0 items; keeping existing PBAP contacts")
@@ -1191,8 +1205,8 @@ func (c *Client) syncCatalogOnce(mode string) bool {
 	c.mu.Unlock()
 	c.saveCachedCatalog(newMap, contacts)
 	c.pbap.SetContacts(contacts)
-	log.Printf("hqclient: synced catalog to PBAP Contacts (playlists=%d albums=%d artists=%d yt_playlists=%d, total_map=%d)",
-		len(pls), len(data.Albums), len(data.Artists), len(ytPls), len(newMap))
+	log.Printf("hqclient: synced catalog to PBAP Contacts (playlists=%d albums=%d artists=%d yt_playlists=%d resume_groups=%d, total_map=%d)",
+		len(pls), len(data.Albums), len(data.Artists), len(ytPls), len(resumeGroups), len(newMap))
 	return true
 }
 
@@ -1301,6 +1315,8 @@ func stableCatalogNumber(kind, canonID string, used map[string]bool) string {
 		prefix = "4"
 	case "yt_playlist":
 		prefix = "6"
+	case "resume_group":
+		prefix = "7"
 	}
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(kind))
@@ -1335,6 +1351,17 @@ func buildStableCatalogFull(
 	albums []catalogAlbumItem,
 	artists []catalogArtistItem,
 	ytPlaylists []catalogPlaylistItem,
+	prev map[string]catalogEntry,
+) (map[string]catalogEntry, []phone.Contact) {
+	return buildStableCatalogWithResume(playlists, albums, artists, ytPlaylists, nil, prev)
+}
+
+func buildStableCatalogWithResume(
+	playlists []catalogPlaylistItem,
+	albums []catalogAlbumItem,
+	artists []catalogArtistItem,
+	ytPlaylists []catalogPlaylistItem,
+	resumeGroups []catalogPlaylistItem,
 	prev map[string]catalogEntry,
 ) (map[string]catalogEntry, []phone.Contact) {
 	type item struct {
@@ -1389,11 +1416,16 @@ func buildStableCatalogFull(
 	for i, p := range ytPlaylists {
 		rawYT[i] = struct{ id, title string }{id: p.ID, title: p.Title}
 	}
+	rawResume := make([]struct{ id, title string }, len(resumeGroups))
+	for i, g := range resumeGroups {
+		rawResume[i] = struct{ id, title string }{id: g.ID, title: g.Title}
+	}
 
 	addItems("playlist", "P ", rawPl)
 	addItems("album", "M ", rawAl)
 	addItems("artist", "S ", rawAr)
 	addItems("yt_playlist", "Y ", rawYT)
+	addItems("resume_group", "R ", rawResume)
 
 	// Assign numbers in canonical (kind, canonID) order so even hash-collision probing is order-independent.
 	order := make([]int, len(items))
@@ -1451,6 +1483,12 @@ func (c *Client) HandleDial(number string) bool {
 		return false
 	}
 
+	// 1016=Resume Listening (https://cv.11100.top/listening): resume last chapter/position & load all 120 chapters into Car Calls (och.vcf)
+	if number == "1016" {
+		c.openCatalogEntry(cfg, catalogEntry{Kind: "resume", ID: "", Title: "Resume Listening"}, true)
+		return true
+	}
+
 	// 1015=YouTube Home: load YouTube Home feed videos into queue & Car Calls (och.vcf) and play
 	if number == "1015" {
 		c.openCatalogEntry(cfg, catalogEntry{Kind: "yt_home", ID: "", Title: "YouTube Home"}, true)
@@ -1485,11 +1523,14 @@ func (c *Client) HandleDial(number string) bool {
 	if strings.HasPrefix(number, "5") && len(number) == 4 {
 		n, err := strconv.Atoi(number)
 		if err == nil && n >= 5001 && (callCount == 0 || n-5001 < callCount) {
-			prevSeq := c.ep.PlaybackSeq()
+			var prevSeq uint64
+			if c.ep != nil {
+				prevSeq = c.ep.PlaybackSeq()
+			}
 			idx := n - 5001
 			log.Printf("hqclient: dial %s -> playing track index %d", number, idx)
 			c.postJSON(cfg, "/api/player/target", map[string]any{"target": cfg.DeviceID}, nil)
-			if err := c.postJSON(cfg, "/api/player/play", map[string]any{"index": idx, "position": 0}, nil); err == nil {
+			if err := c.postJSON(cfg, "/api/player/play", map[string]any{"index": idx, "position": 0}, nil); err == nil && c.ep != nil {
 				c.ep.WaitNextPlaybackStart(prevSeq, 15*time.Second)
 			}
 			return true
@@ -1500,7 +1541,10 @@ func (c *Client) HandleDial(number string) bool {
 }
 
 func (c *Client) openCatalogEntry(cfg Config, entry catalogEntry, waitStart bool) {
-	prevSeq := c.ep.PlaybackSeq()
+	var prevSeq uint64
+	if c.ep != nil {
+		prevSeq = c.ep.PlaybackSeq()
+	}
 	log.Printf("hqclient: opening %s %q (%s)", entry.Kind, entry.Title, entry.ID)
 	c.postJSON(cfg, "/api/player/target", map[string]any{"target": cfg.DeviceID}, nil)
 
@@ -1522,15 +1566,11 @@ func (c *Client) openCatalogEntry(cfg Config, entry catalogEntry, waitStart bool
 
 	var callItems []phone.Contact
 	for i, t := range openResp.Tracks {
-		if i >= 99 {
+		if i >= 998 {
 			break
 		}
-		label := fmt.Sprintf("%02d %s", i+1, t.Title)
-		if t.Artist != "" {
-			label += " - " + t.Artist
-		}
 		callItems = append(callItems, phone.Contact{
-			Name:   label,
+			Name:   formatCallTrackLabel(i, t.Title, t.Artist),
 			Number: fmt.Sprintf("%d", 5001+i),
 		})
 	}
@@ -1544,9 +1584,31 @@ func (c *Client) openCatalogEntry(cfg Config, entry catalogEntry, waitStart bool
 	if c.onNotify != nil {
 		c.onNotify(fmt.Sprintf("Loaded %q (%d tracks) into Car Calls", entry.Title, len(callItems)))
 	}
-	if waitStart && len(callItems) > 0 {
+	if waitStart && len(callItems) > 0 && c.ep != nil {
 		c.ep.WaitNextPlaybackStart(prevSeq, 15*time.Second)
 	}
+}
+
+func hasLeadingNumberPrefix(title string) bool {
+	j := 0
+	for j < len(title) && title[j] >= '0' && title[j] <= '9' {
+		j++
+	}
+	return j > 0 && j+1 < len(title) && title[j] == '.' && title[j+1] == ' '
+}
+
+func formatCallTrackLabel(index int, title, artist string) string {
+	title = strings.TrimSpace(title)
+	var label string
+	if hasLeadingNumberPrefix(title) {
+		label = title
+	} else {
+		label = fmt.Sprintf("%02d %s", index+1, title)
+	}
+	if artist != "" {
+		label += " - " + artist
+	}
+	return label
 }
 
 func (c *Client) postJSON(cfg Config, path string, body any, out any) error {

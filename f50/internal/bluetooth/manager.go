@@ -47,14 +47,21 @@ type DeviceInfo struct {
 
 // Manager wraps bluetoothctl for adapter state, BR/EDR discovery, auto-accept pairing, and auto-reconnect.
 type Manager struct {
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	stdin       io.WriteCloser
-	scanning    bool
-	agentNotice string
-	noticeTime  time.Time
-	autoConnMAC string
-	opMu        sync.Mutex
+	mu           sync.Mutex
+	cmd          *exec.Cmd
+	stdin        io.WriteCloser
+	scanning     bool
+	agentNotice  string
+	noticeTime   time.Time
+	autoConnMAC  string
+	isAudioReady func() bool
+	opMu         sync.Mutex
+}
+
+func (m *Manager) SetAudioReadyCheck(fn func() bool) {
+	m.mu.Lock()
+	m.isAudioReady = fn
+	m.mu.Unlock()
 }
 
 func NewManager() *Manager {
@@ -359,7 +366,7 @@ func (m *Manager) runOneSession() {
 }
 
 func (m *Manager) autoReconnectLoop() {
-	time.Sleep(8 * time.Second)
+	time.Sleep(3 * time.Second)
 	for {
 		unblockBluetoothRfkill()
 		adapter := m.AdapterInfo()
@@ -370,8 +377,12 @@ func (m *Manager) autoReconnectLoop() {
 		mac := m.GetAutoConnect()
 		if mac != "" {
 			info := m.GetDeviceInfo(mac)
-			if info.Paired && !info.Connected {
-				log.Printf("bluetooth: auto-reconnecting to %s", mac)
+			m.mu.Lock()
+			audioCheck := m.isAudioReady
+			m.mu.Unlock()
+			audioMissing := info.Connected && info.HasAudio && audioCheck != nil && !audioCheck()
+			if info.Paired && (!info.Connected || audioMissing) {
+				log.Printf("bluetooth: auto-reconnecting profiles to %s (acl=%v audioMissing=%v)", mac, info.Connected, audioMissing)
 				_, _ = runCmd(15*time.Second, "bluetoothctl", "connect", mac)
 			}
 		}

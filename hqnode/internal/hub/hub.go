@@ -104,12 +104,14 @@ func (c *webClient) sendJSON(v any) error {
 }
 
 type persistedState struct {
-	PreferredTarget string      `json:"preferred_target"`
-	Volume          int         `json:"volume"`
-	QualityMode     string      `json:"quality_mode,omitempty"`
-	Queue           []ytm.Track `json:"queue,omitempty"`
-	Index           int         `json:"index"`
-	Position        int         `json:"position"`
+	PreferredTarget   string      `json:"preferred_target"`
+	Volume            int         `json:"volume"`
+	QualityMode       string      `json:"quality_mode,omitempty"`
+	Queue             []ytm.Track `json:"queue,omitempty"`
+	Index             int         `json:"index"`
+	Position          int         `json:"position"`
+	LastResumeTrackID string      `json:"last_resume_track_id,omitempty"`
+	LastResumePos     int         `json:"last_resume_pos,omitempty"`
 }
 
 type Hub struct {
@@ -117,16 +119,23 @@ type Hub struct {
 	cacheMgr  *cache.Manager
 	stateFile string
 
-	target          string
-	preferredTarget string
-	queue           []ytm.Track
-	index           int
-	status          string
-	position        int
-	lastSavedPos    int
-	consecSkips     int
-	volume          int
-	qualityMode     string
+	extMatch    func(string) bool
+	extPrefetch func(string)
+	extDuration func(string) int
+	extProgress func(string) (cache.DownloadProgress, bool)
+
+	target            string
+	preferredTarget   string
+	queue             []ytm.Track
+	index             int
+	status            string
+	position          int
+	lastSavedPos      int
+	lastResumeTrackID string
+	lastResumePos     int
+	consecSkips       int
+	volume            int
+	qualityMode       string
 
 	devices    map[string]*deviceConn
 	webClients map[*webClient]bool
@@ -165,6 +174,59 @@ func NewHub(cacheMgr *cache.Manager, stateFile string) *Hub {
 	return h
 }
 
+// SetExternalAudio registers an alternate audio provider (e.g. cv.11100.top Listening chapters)
+// so prefetching, cached duration lookup, and progress reporting bypass yt-dlp for matching IDs.
+func (h *Hub) SetExternalAudio(
+	match func(string) bool,
+	prefetch func(string),
+	duration func(string) int,
+	progress func(string) (cache.DownloadProgress, bool),
+) {
+	h.mu.Lock()
+	h.extMatch = match
+	h.extPrefetch = prefetch
+	h.extDuration = duration
+	h.extProgress = progress
+	h.mu.Unlock()
+	go h.fillMissingDurations()
+}
+
+// OnExternalProgress forwards download/synthesis progress from an external audio provider to Web UI clients.
+func (h *Hub) OnExternalProgress(p cache.DownloadProgress) {
+	h.onCacheProgress(p)
+}
+
+// ResumeProgress returns the last played Resume Listening chapter track ID and playback position (seconds).
+func (h *Hub) ResumeProgress() (trackID string, position int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lastResumeTrackID, h.lastResumePos
+}
+
+func isResumeListeningTrackID(id string) bool {
+	return strings.HasPrefix(id, "cv_listen_")
+}
+
+// SetTrackDuration updates the exact duration for any matching track in the queue (even if an estimate >0 was present).
+func (h *Hub) SetTrackDuration(videoID string, durationSec int) {
+	if videoID == "" || durationSec <= 0 {
+		return
+	}
+	h.mu.Lock()
+	changed := false
+	for i := range h.queue {
+		if h.queue[i].ID == videoID && h.queue[i].Duration != durationSec {
+			h.queue[i].Duration = durationSec
+			changed = true
+		}
+	}
+	if changed {
+		h.saveStateLocked()
+		h.broadcastLocked()
+	}
+	h.mu.Unlock()
+}
+
 // UpdateTrackDuration fills in missing (<=0) duration for any matching track in the queue
 // once ffprobe resolves the real length of the cached audio file.
 func (h *Hub) UpdateTrackDuration(videoID string, durationSec int) {
@@ -187,22 +249,36 @@ func (h *Hub) UpdateTrackDuration(videoID string, durationSec int) {
 }
 
 func (h *Hub) fillMissingDurations() {
-	if h.cacheMgr == nil {
-		return
-	}
 	h.mu.Lock()
+	cacheMgr := h.cacheMgr
+	extMatch := h.extMatch
+	extDuration := h.extDuration
 	var ids []string
 	seen := map[string]bool{}
 	for _, t := range h.queue {
-		if t.ID != "" && t.Duration <= 0 && !seen[t.ID] {
+		if t.ID == "" || seen[t.ID] {
+			continue
+		}
+		isExt := extMatch != nil && extMatch(t.ID)
+		if t.Duration <= 0 || isExt {
 			seen[t.ID] = true
 			ids = append(ids, t.ID)
 		}
 	}
 	h.mu.Unlock()
 	for _, id := range ids {
-		if d := h.cacheMgr.DurationForCached(id); d > 0 {
-			h.UpdateTrackDuration(id, d)
+		if extMatch != nil && extMatch(id) {
+			if extDuration != nil {
+				if d := extDuration(id); d > 0 {
+					h.SetTrackDuration(id, d)
+				}
+			}
+			continue
+		}
+		if cacheMgr != nil {
+			if d := cacheMgr.DurationForCached(id); d > 0 {
+				h.UpdateTrackDuration(id, d)
+			}
 		}
 	}
 }
@@ -252,6 +328,12 @@ func (h *Hub) loadState() {
 			h.lastSavedPos = ps.Position
 		}
 	}
+	if ps.LastResumeTrackID != "" {
+		h.lastResumeTrackID = ps.LastResumeTrackID
+		if ps.LastResumePos > 0 {
+			h.lastResumePos = ps.LastResumePos
+		}
+	}
 	log.Printf("hub: restored state (preferred_target=%s, volume=%d, queue=%d, index=%d, pos=%ds)", h.preferredTarget, h.volume, len(h.queue), h.index, h.position)
 }
 
@@ -260,12 +342,14 @@ func (h *Hub) saveStateLocked() {
 		return
 	}
 	ps := persistedState{
-		PreferredTarget: h.preferredTarget,
-		Volume:          h.volume,
-		QualityMode:     h.qualityMode,
-		Queue:           h.queue,
-		Index:           h.index,
-		Position:        h.position,
+		PreferredTarget:   h.preferredTarget,
+		Volume:            h.volume,
+		QualityMode:       h.qualityMode,
+		Queue:             h.queue,
+		Index:             h.index,
+		Position:          h.position,
+		LastResumeTrackID: h.lastResumeTrackID,
+		LastResumePos:     h.lastResumePos,
 	}
 	h.lastSavedPos = h.position
 	b, err := json.MarshalIndent(ps, "", "  ")
@@ -332,7 +416,19 @@ func (h *Hub) snapshotLocked() StateSnapshot {
 				}
 			}
 		}
-		if load == nil && h.cacheMgr != nil {
+		if load == nil && h.extMatch != nil && h.extMatch(curID) && h.extProgress != nil {
+			if p, ok := h.extProgress(curID); ok {
+				pct := int(math.Round(p.Percent))
+				load = &LoadInfo{
+					TrackID:   curID,
+					Stage:     p.Stage,
+					Percent:   pct,
+					SpeedBPS:  p.SpeedBPS,
+					Buffering: p.Stage == "downloading",
+				}
+			}
+		}
+		if load == nil && h.cacheMgr != nil && (h.extMatch == nil || !h.extMatch(curID)) {
 			if p, ok := h.cacheMgr.GetProgress(curID); ok {
 				pct := int(math.Round(p.Percent))
 				load = &LoadInfo{
@@ -577,6 +673,10 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 					h.consecSkips = 0
 				}
 				h.position = dc.info.Position
+				if isResumeListeningTrackID(msg.TrackID) {
+					h.lastResumeTrackID = msg.TrackID
+					h.lastResumePos = h.position
+				}
 				diff := h.position - h.lastSavedPos
 				if diff < 0 {
 					diff = -diff
@@ -687,6 +787,13 @@ func (h *Hub) SetTarget(target string) bool {
 }
 
 func (h *Hub) SetQueue(tracks []ytm.Track, startIndex int) {
+	h.SetQueueAt(tracks, startIndex, 0)
+}
+
+func (h *Hub) SetQueueAt(tracks []ytm.Track, startIndex int, startPos int) {
+	if startPos < 0 {
+		startPos = 0
+	}
 	h.mu.Lock()
 	h.queue = make([]ytm.Track, len(tracks))
 	copy(h.queue, tracks)
@@ -698,7 +805,7 @@ func (h *Hub) SetQueue(tracks []ytm.Track, startIndex int) {
 		}
 	}
 	h.index = startIndex
-	h.position = 0
+	h.position = startPos
 	h.consecSkips = 0
 	h.saveStateLocked()
 	h.broadcastLocked()
@@ -706,7 +813,7 @@ func (h *Hub) SetQueue(tracks []ytm.Track, startIndex int) {
 
 	go h.fillMissingDurations()
 	if startIndex >= 0 {
-		h.PlayIndex(startIndex, 0)
+		h.PlayIndex(startIndex, startPos)
 	}
 }
 
@@ -748,9 +855,20 @@ func (h *Hub) PlayIndex(idx, startSec int) {
 	h.index = idx
 	h.position = startSec
 	h.status = "playing"
-	h.saveStateLocked()
 	track := h.queue[idx]
-	if track.Duration <= 0 && h.cacheMgr != nil {
+	if isResumeListeningTrackID(track.ID) {
+		h.lastResumeTrackID = track.ID
+		h.lastResumePos = startSec
+	}
+	h.saveStateLocked()
+	isExtTrack := h.extMatch != nil && h.extMatch(track.ID)
+	if isExtTrack && h.extDuration != nil {
+		if d := h.extDuration(track.ID); d > 0 && d != track.Duration {
+			h.queue[idx].Duration = d
+			track.Duration = d
+			h.saveStateLocked()
+		}
+	} else if track.Duration <= 0 && h.cacheMgr != nil {
 		if d := h.cacheMgr.DurationForCached(track.ID); d > 0 {
 			h.queue[idx].Duration = d
 			track.Duration = d
@@ -766,12 +884,20 @@ func (h *Hub) PlayIndex(idx, startSec int) {
 	if idx+1 < len(h.queue) {
 		nextID = h.queue[idx+1].ID
 	}
+	extMatch := h.extMatch
+	extPrefetch := h.extPrefetch
 	h.broadcastLocked()
 	h.mu.Unlock()
 
 	// Prefetch next track in background for gapless playback
-	if nextID != "" && h.cacheMgr != nil {
-		h.cacheMgr.Prefetch(nextID)
+	if nextID != "" {
+		if extMatch != nil && extMatch(nextID) {
+			if extPrefetch != nil {
+				extPrefetch(nextID)
+			}
+		} else if h.cacheMgr != nil {
+			h.cacheMgr.Prefetch(nextID)
+		}
 	}
 
 	if dc != nil {
@@ -840,19 +966,37 @@ func (h *Hub) Command(action string, value int) {
 		if dc != nil {
 			go dc.sendJSON(map[string]any{"type": "stop"})
 		}
+	case "pos":
+		if h.target == "web" && value >= 0 {
+			h.position = value
+			if h.index >= 0 && h.index < len(h.queue) && isResumeListeningTrackID(h.queue[h.index].ID) {
+				h.lastResumeTrackID = h.queue[h.index].ID
+				h.lastResumePos = value
+			}
+			h.saveStateLocked()
+		}
+		h.mu.Unlock()
+		return
 	case "seek":
 		if value < 0 {
 			value = 0
 		}
 		h.position = value
-		if dc != nil && h.index >= 0 && h.index < len(h.queue) {
+		if h.index >= 0 && h.index < len(h.queue) {
 			track := h.queue[h.index]
-			go dc.sendJSON(map[string]any{
-				"type":       "seek",
-				"track_id":   track.ID,
-				"position":   value,
-				"stream_url": "/api/stream/" + track.ID,
-			})
+			if isResumeListeningTrackID(track.ID) {
+				h.lastResumeTrackID = track.ID
+				h.lastResumePos = value
+				h.saveStateLocked()
+			}
+			if dc != nil {
+				go dc.sendJSON(map[string]any{
+					"type":       "seek",
+					"track_id":   track.ID,
+					"position":   value,
+					"stream_url": "/api/stream/" + track.ID,
+				})
+			}
 		}
 	case "volume":
 		if value < 0 {

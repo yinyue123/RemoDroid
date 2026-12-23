@@ -5,16 +5,22 @@ TARGET="${1:-root@192.168.77.1}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_OUT="/tmp/f50-bt-arm64"
 
+SSH_OPTS=(-o ConnectTimeout=10)
+TARGET_HOST="${TARGET#*@}"
+if [[ "$TARGET_HOST" == 100.100.* || "$TARGET_HOST" == "f50" ]] && command -v tailscale >/dev/null 2>&1; then
+	SSH_OPTS+=(-o "ProxyCommand=tailscale nc %h %p")
+fi
+
 echo "Building f50-bt for linux/arm64..."
 (cd "$ROOT_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$BUILD_OUT" ./cmd/f50-bt)
 
 echo "Deploying binary, LuCI files, and init scripts to $TARGET..."
-ssh -o ConnectTimeout=5 "$TARGET" "/etc/init.d/f50-bt stop 2>/dev/null || true"
-scp -O "$BUILD_OUT" "$TARGET:/usr/bin/f50-bt"
-tar -C "$ROOT_DIR/luci" -cf - . | ssh "$TARGET" "tar -C / -xf -"
-tar -C "$ROOT_DIR/scripts/init.d" -cf - . | ssh "$TARGET" "tar -C /etc/init.d -xf -"
+ssh "${SSH_OPTS[@]}" "$TARGET" "/etc/init.d/f50-bt stop 2>/dev/null || true"
+scp "${SSH_OPTS[@]}" -O "$BUILD_OUT" "$TARGET:/usr/bin/f50-bt"
+tar -C "$ROOT_DIR/luci" -cf - . | ssh "${SSH_OPTS[@]}" "$TARGET" "tar -C / -xf -"
+tar -C "$ROOT_DIR/scripts/init.d" -cf - . | ssh "${SSH_OPTS[@]}" "$TARGET" "tar -C /etc/init.d -xf -"
 
-ssh "$TARGET" '
+ssh "${SSH_OPTS[@]}" "$TARGET" '
 chmod +x /usr/bin/f50-bt /usr/libexec/rpcd/f50bt /etc/init.d/f50-bt /etc/init.d/mu300-bluetooth
 if [ -f /etc/bluetooth/main.conf ]; then
 	if ! grep -q "^Class = 0x5a020c" /etc/bluetooth/main.conf; then

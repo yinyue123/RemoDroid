@@ -93,6 +93,95 @@ func TestBuildStableCatalogYouTubePlaylists(t *testing.T) {
 	}
 }
 
+func TestBuildStableCatalogResumeGroupsAndDial1016(t *testing.T) {
+	resumeGroups := []catalogPlaylistItem{
+		{ID: "group_01", Title: "01 Technical (1-12)"},
+		{ID: "group_12", Title: "12 Daily life in Singapore 2 (111-120)"},
+	}
+	m, contacts := buildStableCatalogWithResume(nil, nil, nil, nil, resumeGroups, nil)
+	if len(contacts) != 2 {
+		t.Fatalf("expected 2 resume group contacts, got %d", len(contacts))
+	}
+	if contacts[0].Name != "R 01 Technical (1-12)" {
+		t.Fatalf("unexpected contact label: %+v", contacts[0])
+	}
+	for _, ct := range contacts {
+		if !strings.HasPrefix(ct.Number, "7") || len(ct.Number) != 7 {
+			t.Fatalf("expected 7-digit 7xxxxxx number for resume_group, got %q", ct.Number)
+		}
+		if e := m[ct.Number]; e.Kind != "resume_group" {
+			t.Fatalf("expected resume_group entry, got %+v", e)
+		}
+	}
+
+	if got := formatCallTrackLabel(0, "01. Online shop", "Technical · David & Anna"); got != "01. Online shop - Technical · David & Anna" {
+		t.Fatalf("formatCallTrackLabel duplicated prefix: %q", got)
+	}
+	if got := formatCallTrackLabel(119, "120. Dinner at a friend's home", "Daily life in Singapore 2"); got != "120. Dinner at a friend's home - Daily life in Singapore 2" {
+		t.Fatalf("formatCallTrackLabel chapter 120 mismatch: %q", got)
+	}
+	if got := formatCallTrackLabel(0, "Faded", "Alan Walker"); got != "01 Faded - Alan Walker" {
+		t.Fatalf("formatCallTrackLabel normal track mismatch: %q", got)
+	}
+
+	var openedKind string
+	var playedIndex int = -1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/player/target":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/device/open":
+			var req struct {
+				Kind string `json:"kind"`
+				ID   string `json:"id"`
+			}
+			_ = r.ParseForm()
+			var buf [256]byte
+			n, _ := r.Body.Read(buf[:])
+			if strings.Contains(string(buf[:n]), `"resume"`) {
+				openedKind = "resume"
+			}
+			_ = req
+			var tracks strings.Builder
+			tracks.WriteString(`{"title":"Resume Listening","tracks":[`)
+			for i := 1; i <= 120; i++ {
+				if i > 1 {
+					tracks.WriteByte(',')
+				}
+				tracks.WriteString(`{"id":"cv_listen_","title":"01. Ch","artist":"Tech"}`)
+			}
+			tracks.WriteString(`]}`)
+			_, _ = w.Write([]byte(tracks.String()))
+		case "/api/player/play":
+			var buf [256]byte
+			n, _ := r.Body.Read(buf[:])
+			if strings.Contains(string(buf[:n]), `"index":119`) {
+				playedIndex = 119
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		catalog: map[string]catalogEntry{},
+		cfg: Config{
+			Enabled:   true,
+			ServerURL: srv.URL,
+			DeviceID:  "f50",
+		},
+	}
+	if !c.HandleDial("1016") || openedKind != "resume" {
+		t.Fatalf("HandleDial(1016) failed: openedKind=%q", openedKind)
+	}
+	if c.callCount != 120 {
+		t.Fatalf("expected all 120 listening chapters in Car Calls, got %d", c.callCount)
+	}
+	if !c.HandleDial("5120") || playedIndex != 119 {
+		t.Fatalf("HandleDial(5120) failed to play chapter 120 (index 119), playedIndex=%d", playedIndex)
+	}
+}
+
 func TestIsA2DPUnavailableErr(t *testing.T) {
 	if isA2DPUnavailableErr(nil) {
 		t.Fatal("nil error should not match")

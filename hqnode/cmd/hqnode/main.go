@@ -20,6 +20,7 @@ import (
 	"hqnode/internal/cache"
 	"hqnode/internal/gemini"
 	"hqnode/internal/hub"
+	"hqnode/internal/listening"
 	"hqnode/internal/netcfg"
 	"hqnode/internal/ytm"
 	"hqnode/web"
@@ -65,6 +66,8 @@ func main() {
 	dnsIface := flag.String("dns-iface", envOr("HQNODE_DNS_IFACE", ""), "Optional DNS resolution interface name (defaults to -iface)")
 	backupOutboundIface := flag.String("backup-iface", envOr("HQNODE_BACKUP_IFACE", ""), "Optional backup outbound interface name (e.g. tun-jp2-rp)")
 	backupDNSIface := flag.String("backup-dns-iface", envOr("HQNODE_BACKUP_DNS_IFACE", ""), "Optional backup DNS interface name (defaults to -backup-iface)")
+	listeningSiteURL := flag.String("listening-url", envOr("HQNODE_LISTENING_URL", listening.DefaultSiteURL), "Base URL for Resume Listening chapters")
+	listeningPassword := flag.String("listening-password", envOr("HQNODE_LISTENING_PASSWORD", listening.DefaultPassword), "Access password for Resume Listening site")
 	flag.Parse()
 
 	configDir := filepath.Join(*dataDir, "config")
@@ -90,6 +93,21 @@ func main() {
 	cacheMgr := cache.NewManager(cacheDir, *cacheMB, ytmClient.CookiesPath)
 	cacheMgr.SetEnvWrapper(netMgr.ProxyEnv)
 	playHub := hub.NewHub(cacheMgr, filepath.Join(configDir, "player_state.json"))
+	listeningMgr := listening.NewManager(listening.Config{
+		SiteURL:     *listeningSiteURL,
+		Password:    *listeningPassword,
+		AudioDir:    filepath.Join(cacheDir, "listening_audio"),
+		WorkDir:     filepath.Join(cacheDir, "listening_meta"),
+		DialContext: netMgr.DialContext,
+	})
+	listeningMgr.SetOnProgress(playHub.OnExternalProgress)
+	listeningMgr.SetOnDuration(playHub.SetTrackDuration)
+	playHub.SetExternalAudio(
+		listening.IsTrackID,
+		listeningMgr.Prefetch,
+		listeningMgr.DurationForCached,
+		listeningMgr.GetProgress,
+	)
 	geminiMgr := gemini.NewManager(configDir)
 	geminiMgr.SetDialContext(netMgr.DialContext)
 	imgProxy := newImageProxy(filepath.Join(cacheDir, "img"), netMgr.DialContext)
@@ -423,6 +441,27 @@ func main() {
 	mux.HandleFunc("/api/radio", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		vid := strings.TrimSpace(r.URL.Query().Get("video_id"))
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if n, ok := listening.ParseTrackID(vid); ok {
+			_, allTracks, err := listeningMgr.TracksForGroup(r.Context(), "")
+			if err != nil {
+				writeJSON(w, 500, map[string]string{"error": err.Error()})
+				return
+			}
+			if limit <= 0 || limit > 30 {
+				limit = 15
+			}
+			var next []ytm.Track
+			for _, tr := range allTracks {
+				if tn, ok := listening.ParseTrackID(tr.ID); ok && tn > n {
+					next = append(next, tr)
+					if len(next) >= limit {
+						break
+					}
+				}
+			}
+			writeJSON(w, 200, map[string]any{"tracks": next})
+			return
+		}
 		tracks, err := ytmClient.Radio(vid, limit)
 		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
@@ -431,16 +470,49 @@ func main() {
 		writeJSON(w, 200, map[string]any{"tracks": tracks})
 	}))
 
+	// Resume Listening (https://cv.11100.top/listening) catalog & cover artwork APIs
+	mux.HandleFunc("/api/listening/catalog", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cache") == "1" {
+			if cat, ok := listeningMgr.CachedCatalog(); ok {
+				w.Header().Set("X-HQNode-Cache", "hit")
+				writeJSON(w, 200, cat)
+				return
+			}
+			w.Header().Set("X-HQNode-Cache", "miss")
+			w.WriteHeader(204)
+			return
+		}
+		refresh := r.URL.Query().Get("refresh") == "1"
+		cat, err := listeningMgr.Catalog(r.Context(), refresh)
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		w.Header().Set("X-HQNode-Cache", "fresh")
+		writeJSON(w, 200, cat)
+	}))
+
+	mux.HandleFunc(listening.CoverURLPath, requireAuth(listeningMgr.ServeCover))
+
 	mux.HandleFunc("/api/lyrics", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		vid := strings.TrimSpace(r.URL.Query().Get("video_id"))
 		if !ytm.ValidVideoID(vid) {
 			writeJSON(w, 400, map[string]string{"error": "invalid video id"})
 			return
 		}
+		refresh := r.URL.Query().Get("refresh") == "1"
+		if listening.IsTrackID(vid) {
+			data, err := listeningMgr.Lyrics(r.Context(), vid, refresh)
+			if err != nil {
+				writeJSON(w, 500, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, 200, data)
+			return
+		}
 		title := strings.TrimSpace(r.URL.Query().Get("title"))
 		artist := strings.TrimSpace(r.URL.Query().Get("artist"))
 		durSec, _ := strconv.Atoi(r.URL.Query().Get("duration"))
-		refresh := r.URL.Query().Get("refresh") == "1"
 		cacheKey := "lyrics_v2:" + vid
 		if !refresh {
 			if raw, ok := metaCache.Get(cacheKey); ok {
@@ -607,9 +679,25 @@ func main() {
 		})
 	}))
 
-	// Aggregated catalog for F50 Bluetooth PBAP Contacts (mode=library|home|explore|youtube)
+	// Aggregated catalog for F50 Bluetooth PBAP Contacts (mode=library|home|explore|youtube|resume)
 	mux.HandleFunc("/api/device/catalog", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
+		if mode == "resume" {
+			groups, err := listeningMgr.GroupsForContacts(r.Context())
+			if err != nil {
+				log.Printf("hqnode: /api/device/catalog?mode=resume failed: %v", err)
+				writeJSON(w, 502, map[string]string{"error": "resume listening catalog unavailable"})
+				return
+			}
+			writeJSON(w, 200, map[string]any{
+				"playlists":     []ytm.Playlist{},
+				"albums":        []ytm.Album{},
+				"artists":       []ytm.Artist{},
+				"resume_groups": groups,
+				"playlist_kind": "resume_group",
+			})
+			return
+		}
 		if mode == "youtube" {
 			var pls []ytm.Playlist
 			if raw, ok := metaCache.Get("yt_playlists"); ok {
@@ -706,19 +794,24 @@ func main() {
 		}
 
 		var (
-			pls     []ytm.Playlist
-			albums  []ytm.Album
-			artists []ytm.Artist
-			ytPls   []ytm.Playlist
-			errP    error
-			errA    error
-			errAr   error
-			wg      sync.WaitGroup
+			pls          []ytm.Playlist
+			albums       []ytm.Album
+			artists      []ytm.Artist
+			ytPls        []ytm.Playlist
+			resumeGroups []ytm.Playlist
+			errP         error
+			errA         error
+			errAr        error
+			wg           sync.WaitGroup
 		)
-		wg.Add(4)
+		wg.Add(5)
 		go func() { defer wg.Done(); pls, errP = ytmClient.LibraryPlaylists(40) }()
 		go func() { defer wg.Done(); albums, errA = ytmClient.LibraryAlbums(40) }()
 		go func() { defer wg.Done(); artists, errAr = ytmClient.LibraryArtists(40) }()
+		go func() {
+			defer wg.Done()
+			resumeGroups, _ = listeningMgr.GroupsForContacts(r.Context())
+		}()
 		go func() {
 			defer wg.Done()
 			if raw, ok := metaCache.Get("yt_playlists"); ok {
@@ -741,16 +834,17 @@ func main() {
 			}
 		}()
 		wg.Wait()
-		if errP != nil && errA != nil && errAr != nil && len(ytPls) == 0 {
+		if errP != nil && errA != nil && errAr != nil && len(ytPls) == 0 && len(resumeGroups) == 0 {
 			log.Printf("hqnode: /api/device/catalog failed: playlists=%v albums=%v artists=%v", errP, errA, errAr)
 			writeJSON(w, 502, map[string]string{"error": "youtube music catalog unavailable"})
 			return
 		}
 		writeJSON(w, 200, map[string]any{
-			"playlists":    pls,
-			"albums":       albums,
-			"artists":      artists,
-			"yt_playlists": ytPls,
+			"playlists":     pls,
+			"albums":        albums,
+			"artists":       artists,
+			"yt_playlists":  ytPls,
+			"resume_groups": resumeGroups,
 		})
 	}))
 
@@ -790,11 +884,33 @@ func main() {
 			return
 		}
 		var (
-			title  string
-			tracks []ytm.Track
-			err    error
+			title    string
+			tracks   []ytm.Track
+			startIdx int
+			startPos int
+			err      error
 		)
 		switch req.Kind {
+		case "resume":
+			title, tracks, err = listeningMgr.TracksForGroup(r.Context(), "")
+			if err == nil && len(tracks) > 0 {
+				savedID, savedPos := playHub.ResumeProgress()
+				if savedID != "" {
+					for i, tr := range tracks {
+						if tr.ID == savedID {
+							startIdx = i
+							startPos = savedPos
+							if tr.Duration > 0 && startPos >= tr.Duration-8 {
+								startIdx = (i + 1) % len(tracks)
+								startPos = 0
+							}
+							break
+						}
+					}
+				}
+			}
+		case "resume_group":
+			title, tracks, err = listeningMgr.TracksForGroup(r.Context(), req.ID)
 		case "playlist":
 			title, tracks, err = ytmClient.PlaylistTracks(req.ID, 60)
 		case "yt_playlist":
@@ -929,7 +1045,7 @@ func main() {
 			return
 		}
 		if len(tracks) > 0 {
-			playHub.SetQueue(tracks, 0)
+			playHub.SetQueueAt(tracks, startIdx, startPos)
 		}
 		writeJSON(w, 200, map[string]any{
 			"title":  title,
@@ -1032,8 +1148,24 @@ func main() {
 	mux.HandleFunc("/api/img", requireAuth(imgProxy.ServeHTTP))
 
 	// On-demand Range-proxied video stream endpoint + next-track 480p prefetch (zero bandwidth unless browser enables video)
-	mux.HandleFunc("/api/video/prefetch/", requireAuth(videoProxy.ServePrefetch))
-	mux.HandleFunc("/api/video/", requireAuth(videoProxy.ServeHTTP))
+	mux.HandleFunc("/api/video/prefetch/", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		vid := strings.TrimPrefix(r.URL.Path, "/api/video/prefetch/")
+		vid = strings.TrimSpace(strings.Split(vid, "/")[0])
+		if listening.IsTrackID(vid) {
+			writeJSON(w, 200, map[string]any{"ok": true, "audio_only": true})
+			return
+		}
+		videoProxy.ServePrefetch(w, r)
+	}))
+	mux.HandleFunc("/api/video/", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		vid := strings.TrimPrefix(r.URL.Path, "/api/video/")
+		vid = strings.TrimSpace(strings.Split(vid, "/")[0])
+		if listening.IsTrackID(vid) {
+			writeJSON(w, 404, map[string]string{"error": "audio-only listening chapter"})
+			return
+		}
+		videoProxy.ServeHTTP(w, r)
+	}))
 
 	// Audio stream endpoint (supports HTTP Range for browsers and ?start=<sec> for F50 seeking)
 	mux.HandleFunc("/api/stream/", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -1041,6 +1173,11 @@ func main() {
 		vid = strings.TrimSpace(strings.Split(vid, "/")[0])
 		if !ytm.ValidVideoID(vid) {
 			writeJSON(w, 400, map[string]string{"error": "invalid video id"})
+			return
+		}
+		startSec, _ := strconv.Atoi(r.URL.Query().Get("start"))
+		if listening.IsTrackID(vid) {
+			listeningMgr.ServeStream(w, r, vid, startSec)
 			return
 		}
 		filePath, err := cacheMgr.Ensure(r.Context(), vid)
@@ -1054,7 +1191,6 @@ func main() {
 			}
 		}(vid, filePath)
 
-		startSec, _ := strconv.Atoi(r.URL.Query().Get("start"))
 		if startSec > 0 {
 			w.Header().Set("Content-Type", "audio/ogg")
 			cmd := exec.CommandContext(r.Context(), "ffmpeg",

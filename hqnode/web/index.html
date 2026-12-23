@@ -624,6 +624,9 @@
     <button class="tab" data-tab="youtube" title="YouTube" aria-label="YouTube">
       <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="4"/><polygon points="10,9 16,12 10,15" fill="currentColor" stroke="none"/></svg>
     </button>
+    <button class="tab" data-tab="listening" title="Listening (cv.11100.top)" aria-label="Listening">
+      <svg viewBox="0 0 24 24"><path d="M4 13v-1a8 8 0 0 1 16 0v1"/><rect x="3" y="13" width="4" height="7" rx="2"/><rect x="17" y="13" width="4" height="7" rx="2"/></svg>
+    </button>
     <button class="tab" data-tab="search" title="Search" aria-label="Search">
       <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4.2-4.2"/></svg>
     </button>
@@ -725,6 +728,22 @@
     <div id="yt-tracks" class="track-list" style="display:none;"></div>
   </section>
 
+  <section id="tab-listening" style="display:none;">
+    <div id="listening-groups" class="mood-chips"></div>
+    <div class="row" style="justify-content:space-between;">
+      <div>
+        <strong id="listening-header">Resume Listening</strong>
+        <span id="listening-sub" class="muted" style="margin-left:8px;"></span>
+      </div>
+      <div class="row" style="margin:0;">
+        <button id="listening-transcript-btn" class="btn">Transcript</button>
+        <button id="listening-play-all" class="btn primary" style="display:none;">Play All</button>
+        <button id="listening-refresh" class="btn">Refresh</button>
+      </div>
+    </div>
+    <div id="listening-tracks" class="track-list"></div>
+  </section>
+
   <section id="tab-queue" style="display:none;">
     <div class="queue-tabs">
       <button class="queue-tab active" data-qtab="upnext">Up Next</button>
@@ -786,9 +805,9 @@
     </div>
 
     <div class="card">
-      <h3>Gemini Live Voice Call (Dial 1003 "00 Gemini" in Car)</h3>
+      <h3>Gemini Live Voice Call (Dial 1003 "G Gemini" in Car)</h3>
       <p class="muted">
-        Configure your Google AI Studio API Key so dialing <code>1003</code> (<strong>00 Gemini</strong>) on your car head unit opens a real-time voice call with Gemini Live.
+        Configure your Google AI Studio API Key so dialing <code>1003</code> (<strong>G Gemini</strong>) on your car head unit opens a real-time voice call with Gemini Live.
         Status: <strong id="gemini-status">Checking...</strong>
       </p>
       <div class="row">
@@ -1007,7 +1026,7 @@ let webAudioBufPct = 0;
 let lastWebBufEnd = 0;
 let lastWebBufAt = 0;
 let webAudioSpeedBPS = 0;
-let viewState = { tab: 'home', lib: 'all', yt: 'home', qtab: 'upnext', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
+let viewState = { tab: 'home', lib: 'all', yt: 'home', listenGroup: 'all', qtab: 'upnext', detailType: '', detailId: '', detailTitle: '', q: '', filter: 'songs' };
 
 function getSilentWavURL() {
   if (silentWavURL) return silentWavURL;
@@ -1368,6 +1387,9 @@ function syncAudioWithState() {
     primeRemoteAudio();
     api('/api/player/play', { method: 'POST', body: JSON.stringify({ index: idx, position: 0 }) }).catch(e => showNotice(e.message, true));
   });
+  if (listeningCatalogData && $('tab-listening') && $('tab-listening').style.display !== 'none') {
+    renderListeningView();
+  }
 }
 
 function fmtSpeed(bps) {
@@ -1498,6 +1520,14 @@ audio.addEventListener('stalled', () => { webAudioBuffering = true; webAudioStal
 audio.addEventListener('playing', () => { webAudioBuffering = false; webAudioStalled = false; if (state.target === 'web') renderSeekProgress(); });
 audio.addEventListener('canplay', () => { webAudioBuffering = false; webAudioStalled = false; if (state.target === 'web') renderSeekProgress(); });
 audio.addEventListener('loadstart', () => { webAudioBufPct = 0; lastWebBufEnd = 0; lastWebBufAt = 0; webAudioSpeedBPS = 0; });
+audio.addEventListener('pause', () => {
+  if (state.target === 'web' && !audio.ended) {
+    const pos = Math.floor(audio.currentTime || 0);
+    if (pos > 0) {
+      api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'pos', value: pos }) }).catch(() => {});
+    }
+  }
+});
 audio.addEventListener('ended', () => {
   if (state.target === 'web') {
     api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'next' }) }).catch(() => {});
@@ -1995,6 +2025,7 @@ $('seek-bar').onchange = e => {
   renderSeekProgress();
   if (state.target === 'web') {
     audio.currentTime = pos;
+    api('/api/player/command', { method: 'POST', body: JSON.stringify({ action: 'pos', value: pos }) }).catch(() => {});
   } else {
     state.position = pos;
     remotePosBase = pos;
@@ -2150,7 +2181,7 @@ let detailReturnTab = 'playlists';
 function openDetailFromShelf(kind, id, title, sourceTab) {
   detailReturnTab = sourceTab || 'playlists';
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === sourceTab));
-  ['home', 'explore', 'search', 'playlists', 'youtube', 'queue', 'gemini', 'settings'].forEach(t => {
+  ['home', 'explore', 'search', 'playlists', 'youtube', 'listening', 'queue', 'gemini', 'settings'].forEach(t => {
     $('tab-' + t).style.display = (t === 'playlists') ? 'block' : 'none';
   });
   if (kind === 'album') openAlbum(id, title);
@@ -2745,6 +2776,150 @@ $('yt-play-all').onclick = () => {
   primeRemoteAudio();
   api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentYTTracks, index: 0 }) });
 };
+
+// Dedicated Resume Listening tab (https://cv.11100.top/listening, 120 chapters across 12 groups)
+let currentListeningGroup = 'all';
+let listeningCatalogData = null; // { groups: [...], tracks: [...] }
+let currentListeningTracks = [];
+let listeningLoadGen = 0;
+
+function renderListeningView() {
+  const data = listeningCatalogData || { groups: [], tracks: [] };
+  const groups = data.groups || [];
+  const allTracks = data.tracks || [];
+  if (currentListeningGroup !== 'all' && !groups.some(g => g.id === currentListeningGroup)) {
+    currentListeningGroup = 'all';
+  }
+
+  const chipWrap = $('listening-groups');
+  chipWrap.innerHTML = '';
+  const makeChip = (id, label) => {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'mood-chip' + (currentListeningGroup === id ? ' active' : '');
+    chip.textContent = label;
+    chip.onclick = () => {
+      currentListeningGroup = id;
+      saveViewState({ tab: 'listening', listenGroup: id });
+      renderListeningView();
+    };
+    chipWrap.appendChild(chip);
+  };
+  makeChip('all', `All (${allTracks.length})`);
+  groups.forEach(g => {
+    makeChip(g.id, `${g.title} (${g.range})`);
+  });
+
+  const activeGroup = groups.find(g => g.id === currentListeningGroup);
+  const filtered = currentListeningGroup === 'all'
+    ? allTracks
+    : allTracks.filter(t => t.group_id === currentListeningGroup);
+  currentListeningTracks = filtered;
+
+  $('listening-header').textContent = activeGroup
+    ? `${activeGroup.title} (${activeGroup.range})`
+    : 'Resume Listening';
+  const readyCnt = filtered.filter(t => t.ready).length;
+  $('listening-sub').textContent = filtered.length
+    ? `${filtered.length} chapters · ${readyCnt} preloaded`
+    : '';
+  $('listening-play-all').style.display = filtered.length ? 'inline-block' : 'none';
+
+  const container = $('listening-tracks');
+  container.innerHTML = '';
+  if (!filtered.length) {
+    container.innerHTML = '<div class="muted" style="padding:12px 0;">No listening chapters found.</div>';
+    return;
+  }
+  const curId = (state.index >= 0 && state.queue[state.index]) ? state.queue[state.index].id : '';
+  filtered.forEach((t, idx) => {
+    const row = document.createElement('div');
+    row.className = 'track' + (t.id === curId ? ' playing' : '');
+    const img = document.createElement('img');
+    img.src = imgProxy(t.thumbnail || '/api/listening/cover.png');
+    img.loading = 'lazy';
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.innerHTML = '<div class="title"></div><div class="sub"></div>';
+    meta.querySelector('.title').textContent = t.title;
+    meta.querySelector('.sub').textContent = t.artist || t.group || '';
+    if (t.ready) {
+      const badge = document.createElement('span');
+      badge.className = 'pill online';
+      badge.style.marginLeft = '6px';
+      badge.textContent = 'Ready';
+      meta.querySelector('.sub').appendChild(badge);
+    }
+    const dur = document.createElement('div');
+    dur.className = 'dur';
+    dur.textContent = fmtTime(t.duration);
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const addBtn = document.createElement('button');
+    addBtn.className = 'btn sm';
+    addBtn.textContent = '+ Queue';
+    addBtn.onclick = e => {
+      e.stopPropagation();
+      api('/api/queue/append', { method: 'POST', body: JSON.stringify({ tracks: [t] }) })
+        .then(() => showNotice('Added "' + t.title + '" to queue'))
+        .catch(err => showNotice(err.message, true));
+    };
+    actions.appendChild(addBtn);
+    row.append(img, meta, dur, actions);
+    row.onclick = () => {
+      primeRemoteAudio();
+      api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: filtered, index: idx }) })
+        .catch(err => showNotice(err.message, true));
+    };
+    container.appendChild(row);
+  });
+}
+
+async function loadListening(forceRefresh) {
+  const gen = ++listeningLoadGen;
+  saveViewState({ tab: 'listening', listenGroup: currentListeningGroup });
+  if (forceRefresh) {
+    setRefreshLoading($('listening-refresh'), true, 'Loading...');
+    try {
+      const fresh = await api('/api/listening/catalog?refresh=1');
+      if (gen !== listeningLoadGen) return;
+      listeningCatalogData = fresh;
+      writePageCache('listening:catalog', fresh);
+      renderListeningView();
+      showNotice('');
+    } catch (e) {
+      if (gen === listeningLoadGen) showNotice(e.message, true);
+    } finally {
+      if (gen === listeningLoadGen) setRefreshLoading($('listening-refresh'), false);
+    }
+    return;
+  }
+  await fetchCachedThenFresh(
+    '/api/listening/catalog',
+    'listening:catalog',
+    () => gen === listeningLoadGen,
+    data => {
+      listeningCatalogData = data;
+      renderListeningView();
+    },
+    () => {
+      $('listening-tracks').innerHTML = '<div class="muted" style="padding:12px 0;">Loading chapters from cv.11100.top/listening...</div>';
+    },
+    $('listening-refresh')
+  );
+}
+
+$('listening-refresh').onclick = () => loadListening(true);
+$('listening-play-all').onclick = () => {
+  if (!currentListeningTracks.length) return;
+  primeRemoteAudio();
+  api('/api/queue/set', { method: 'POST', body: JSON.stringify({ tracks: currentListeningTracks, index: 0 }) })
+    .catch(err => showNotice(err.message, true));
+};
+$('listening-transcript-btn').onclick = () => {
+  switchTab('queue', false);
+  setQueueSubtab('lyrics', false);
+};
 function loadPlaylists() { loadLibrary(currentLibTab); }
 $('pl-refresh').onclick = () => {
   if (currentLibDetail) {
@@ -3079,6 +3254,13 @@ function syncVideoWithState(forceSeek) {
     setVideoOverlay('Play a song or video to display stream');
     return;
   }
+  if (String(cur.id).startsWith('cv_listen_')) {
+    if (videoTitle) videoTitle.textContent = cur.title || 'Listening';
+    stopVideoStream();
+    setVideoBadge('Audio Only', '');
+    setVideoOverlay('Audio-only listening chapter · tap Now Playing for synced transcript');
+    return;
+  }
   if (videoTitle) videoTitle.textContent = cur.title || 'Video';
   if (videoLoadedID !== cur.id) {
     videoLoadedID = cur.id;
@@ -3350,7 +3532,7 @@ $('clear-cache').onclick = async () => {
 function switchTab(tab, fromRestore) {
   if (tab === 'liked') { tab = 'playlists'; currentLibTab = 'liked'; }
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  ['home', 'explore', 'search', 'playlists', 'youtube', 'queue', 'gemini', 'settings'].forEach(t => {
+  ['home', 'explore', 'search', 'playlists', 'youtube', 'listening', 'queue', 'gemini', 'settings'].forEach(t => {
     $('tab-' + t).style.display = (t === tab) ? 'block' : 'none';
   });
   if (!fromRestore) saveViewState({ tab });
@@ -3358,6 +3540,9 @@ function switchTab(tab, fromRestore) {
     loadHome();
   } else if (tab === 'explore') {
     loadExplore();
+  } else if (tab === 'listening') {
+    if (fromRestore && viewState.listenGroup) currentListeningGroup = viewState.listenGroup;
+    loadListening(false);
   } else if (tab === 'youtube') {
     if (fromRestore && viewState.yt) currentYTTab = viewState.yt;
     if (fromRestore && viewState.detailType === 'yt_playlist' && viewState.detailId) {
