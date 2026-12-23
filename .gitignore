@@ -14,3 +14,5 @@ browser/hqnode/browser.conf
 # the Hermes container's keys (browser/hermes/hqnode/hermes.env.example)
 /browser/hermes/hqnode/hermes.env
 /browser/hermes/hqnode/frpc.toml
+# F50 music server live settings (music/music.env.example is tracked)
+/music/music.env
