@@ -100,6 +100,7 @@ func main() {
 		WorkDir:     filepath.Join(cacheDir, "listening_meta"),
 		DialContext: netMgr.DialContext,
 	})
+	defer listeningMgr.Close()
 	listeningMgr.SetOnProgress(playHub.OnExternalProgress)
 	listeningMgr.SetOnDuration(playHub.SetTrackDuration)
 	playHub.SetExternalAudio(
@@ -108,6 +109,7 @@ func main() {
 		listeningMgr.DurationForCached,
 		listeningMgr.GetProgress,
 	)
+	playHub.SetExternalNotifyPlaying(listeningMgr.NotifyPlaying)
 	geminiMgr := gemini.NewManager(configDir)
 	geminiMgr.SetDialContext(netMgr.DialContext)
 	imgProxy := newImageProxy(filepath.Join(cacheDir, "img"), netMgr.DialContext)

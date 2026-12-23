@@ -248,18 +248,23 @@ func amplifyMP3Bytes(ctx context.Context, rawMP3 []byte) ([]byte, bool) {
 type chapterBuild struct {
 	mu           sync.Mutex
 	notifyCh     chan struct{}
+	cancel       context.CancelFunc
+	foreground   bool
 	modeResolved bool
 	fromFile     bool
 	filePath     string
 	buf          []byte
 	done         bool
+	canceled     bool
 	err          error
 	durationSec  int
 }
 
-func newChapterBuild() *chapterBuild {
+func newChapterBuild(foreground bool, cancel context.CancelFunc) *chapterBuild {
 	return &chapterBuild{
-		notifyCh: make(chan struct{}),
+		notifyCh:   make(chan struct{}),
+		cancel:     cancel,
+		foreground: foreground,
 	}
 }
 
@@ -296,13 +301,23 @@ type Manager struct {
 	catalogFetched time.Time
 	catLoading     chan struct{}
 
-	buildMu    sync.Mutex
-	builds     map[string]*chapterBuild
-	clipMu     sync.Mutex
-	clipFlight map[string]*clipFlight
+	buildMu          sync.Mutex
+	builds           map[string]*chapterBuild
+	activeTrackID    string
+	activeSetAt      time.Time
+	queuedPrefetchID string
+	r2Uploading      map[string]bool
+	liveProgress     map[string]cache.DownloadProgress
+	clipMu           sync.Mutex
+	clipFlight       map[string]*clipFlight
 
 	onProgress func(cache.DownloadProgress)
 	onDuration func(trackID string, durationSec int)
+
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
+	closed     bool
+	bgWG       sync.WaitGroup
 }
 
 type Config struct {
@@ -347,6 +362,7 @@ func NewManager(cfg Config) *Manager {
 		ResponseHeaderTimeout: 45 * time.Second,
 	}
 
+	rootCtx, rootCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		siteURL:      site,
 		password:     pw,
@@ -359,10 +375,50 @@ func NewManager(cfg Config) *Manager {
 		chapterByNum: map[int]*Chapter{},
 		r2ReadyKeys:  map[string]bool{},
 		builds:       map[string]*chapterBuild{},
+		r2Uploading:  map[string]bool{},
+		liveProgress: map[string]cache.DownloadProgress{},
 		clipFlight:   map[string]*clipFlight{},
+		rootCtx:      rootCtx,
+		rootCancel:   rootCancel,
 	}
 	m.loadDiskCatalogCache()
 	return m
+}
+
+// Close cancels in-flight background preloads/uploads and waits for background goroutines to finish.
+func (m *Manager) Close() {
+	m.buildMu.Lock()
+	if !m.closed {
+		m.closed = true
+		if m.rootCancel != nil {
+			m.rootCancel()
+		}
+		for _, b := range m.builds {
+			b.mu.Lock()
+			cancel := b.cancel
+			b.canceled = true
+			b.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+		}
+	}
+	m.buildMu.Unlock()
+	m.bgWG.Wait()
+}
+
+func (m *Manager) goBg(fn func()) {
+	m.buildMu.Lock()
+	if m.closed {
+		m.buildMu.Unlock()
+		return
+	}
+	m.bgWG.Add(1)
+	m.buildMu.Unlock()
+	go func() {
+		defer m.bgWG.Done()
+		fn()
+	}()
 }
 
 func (m *Manager) SetOnProgress(fn func(cache.DownloadProgress)) {
@@ -380,6 +436,13 @@ func (m *Manager) SetOnDuration(fn func(trackID string, durationSec int)) {
 func (m *Manager) emitProgress(p cache.DownloadProgress) {
 	p.UpdatedAt = time.Now().UnixMilli()
 	m.buildMu.Lock()
+	if p.VideoID != "" {
+		if p.Stage == "" || p.Stage == "cached" {
+			delete(m.liveProgress, p.VideoID)
+		} else {
+			m.liveProgress[p.VideoID] = p
+		}
+	}
 	cb := m.onProgress
 	m.buildMu.Unlock()
 	if cb != nil {
@@ -1325,7 +1388,59 @@ func (m *Manager) tryFetchR2ChapterBundle(ctx context.Context, ch *Chapter) (map
 	return clipMap, nil
 }
 
+func (m *Manager) isR2Ready(fileKey string) bool {
+	if fileKey == "" {
+		return false
+	}
+	m.catMu.Lock()
+	ok := m.r2ReadyKeys != nil && m.r2ReadyKeys[fileKey]
+	m.catMu.Unlock()
+	return ok
+}
+
+func (m *Manager) markR2Ready(fileKey string) {
+	if fileKey == "" {
+		return
+	}
+	m.catMu.Lock()
+	if m.r2ReadyKeys == nil {
+		m.r2ReadyKeys = map[string]bool{}
+	}
+	changed := !m.r2ReadyKeys[fileKey]
+	m.r2ReadyKeys[fileKey] = true
+	var chaptersCopy []Chapter
+	var keysCopy map[string]bool
+	if changed && len(m.chapters) > 0 {
+		chaptersCopy = make([]Chapter, len(m.chapters))
+		copy(chaptersCopy, m.chapters)
+		keysCopy = make(map[string]bool, len(m.r2ReadyKeys))
+		for k, v := range m.r2ReadyKeys {
+			keysCopy[k] = v
+		}
+	}
+	m.catMu.Unlock()
+	if len(chaptersCopy) > 0 {
+		m.saveDiskCatalogCache(chaptersCopy, keysCopy)
+	}
+}
+
 func (m *Manager) uploadR2ChapterBundle(ch *Chapter, clipMap map[string][]byte) {
+	if ch == nil || ch.FileKey == "" || m.isR2Ready(ch.FileKey) {
+		return
+	}
+	m.buildMu.Lock()
+	if m.r2Uploading[ch.FileKey] {
+		m.buildMu.Unlock()
+		return
+	}
+	m.r2Uploading[ch.FileKey] = true
+	m.buildMu.Unlock()
+	defer func() {
+		m.buildMu.Lock()
+		delete(m.r2Uploading, ch.FileKey)
+		m.buildMu.Unlock()
+	}()
+
 	uniq := uniqueClips(ch.Clips)
 	sizes := make([]int, len(uniq))
 	totalAudio := 0
@@ -1348,23 +1463,34 @@ func (m *Manager) uploadR2ChapterBundle(ch *Chapter, clipMap map[string][]byte) 
 		bundle = append(bundle, clipMap[clipKey(c.Voice, c.Text)]...)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
 	u := "/api/listening-file?name=" + url.QueryEscape(ch.FileKey)
-	resp, err := m.authedDo(ctx, http.MethodPut, u, "application/octet-stream", bundle)
-	if err != nil {
-		log.Printf("listening: upload R2 bundle %s failed: %v", ch.FileKey, err)
-		return
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		m.catMu.Lock()
-		if m.r2ReadyKeys == nil {
-			m.r2ReadyKeys = map[string]bool{}
+	for attempt := 1; attempt <= 3; attempt++ {
+		if m.rootCtx.Err() != nil {
+			return
 		}
-		m.r2ReadyKeys[ch.FileKey] = true
-		m.catMu.Unlock()
-		log.Printf("listening: uploaded whole-chapter R2 bundle %s (%.2f MB)", ch.FileKey, float64(len(bundle))/(1024*1024))
+		ctx, cancel := context.WithTimeout(m.rootCtx, 45*time.Second)
+		resp, err := m.authedDo(ctx, http.MethodPut, u, "application/octet-stream", bundle)
+		if err == nil {
+			_ = resp.Body.Close()
+			cancel()
+			if resp.StatusCode == http.StatusOK {
+				m.markR2Ready(ch.FileKey)
+				log.Printf("listening: uploaded whole-chapter R2 bundle %s (%.2f MB)", ch.FileKey, float64(len(bundle))/(1024*1024))
+				return
+			}
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+				log.Printf("listening: upload R2 bundle %s HTTP %d", ch.FileKey, resp.StatusCode)
+				return
+			}
+			err = fmt.Errorf("HTTP %d", resp.StatusCode)
+		} else {
+			cancel()
+		}
+		if attempt == 3 {
+			log.Printf("listening: upload R2 bundle %s failed: %v", ch.FileKey, err)
+			return
+		}
+		time.Sleep(time.Duration(attempt*2) * time.Second)
 	}
 }
 
@@ -1406,29 +1532,95 @@ func (m *Manager) assembleAndPersist(ch *Chapter, clipMap map[string][]byte) (st
 	return finalPath, durSec, nil
 }
 
-func (m *Manager) startOrJoinBuild(ch *Chapter) *chapterBuild {
+func (m *Manager) cancelBackgroundBuildsLocked(keepIDs ...string) {
+	keep := make(map[string]bool, len(keepIDs))
+	for _, id := range keepIDs {
+		if id != "" {
+			keep[id] = true
+		}
+	}
+	for id, b := range m.builds {
+		if keep[id] {
+			continue
+		}
+		b.mu.Lock()
+		fg := b.foreground
+		done := b.done
+		cancel := b.cancel
+		if !fg && !done {
+			b.canceled = true
+		}
+		b.mu.Unlock()
+		if !fg && !done {
+			delete(m.builds, id)
+			if cancel != nil {
+				cancel()
+			}
+		}
+	}
+}
+
+func (m *Manager) hasActiveForegroundBuildLocked() bool {
+	if m.activeTrackID != "" {
+		if b, ok := m.builds[m.activeTrackID]; ok {
+			b.mu.Lock()
+			done := b.done
+			b.mu.Unlock()
+			if !done {
+				return true
+			}
+		}
+		if _, _, onDisk := m.cachedMP3Duration(m.activeTrackID); !onDisk && time.Since(m.activeSetAt) < 10*time.Second {
+			return true
+		}
+	}
+	for _, b := range m.builds {
+		b.mu.Lock()
+		busy := b.foreground && !b.done
+		b.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) startOrJoinBuild(ch *Chapter, foreground bool) *chapterBuild {
 	m.buildMu.Lock()
+	if foreground {
+		m.cancelBackgroundBuildsLocked(ch.ID)
+	}
 	if b, ok := m.builds[ch.ID]; ok {
+		if foreground {
+			b.mu.Lock()
+			b.foreground = true
+			b.mu.Unlock()
+		}
 		m.buildMu.Unlock()
 		return b
 	}
-	b := newChapterBuild()
+	parentCtx, jobCancel := context.WithCancel(m.rootCtx)
+	b := newChapterBuild(foreground, jobCancel)
 	m.builds[ch.ID] = b
 	m.buildMu.Unlock()
 
-	go func() {
+	m.goBg(func() {
 		defer func() {
+			jobCancel()
 			m.buildMu.Lock()
-			delete(m.builds, ch.ID)
+			if cur, ok := m.builds[ch.ID]; ok && cur == b {
+				delete(m.builds, ch.ID)
+			}
 			m.buildMu.Unlock()
+			m.goBg(m.triggerQueuedPrefetch)
 		}()
-		m.runChapterBuild(ch, b)
-	}()
+		m.runChapterBuild(parentCtx, ch, b)
+	})
 	return b
 }
 
-func (m *Manager) runChapterBuild(ch *Chapter, b *chapterBuild) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+func (m *Manager) runChapterBuild(parentCtx context.Context, ch *Chapter, b *chapterBuild) {
+	ctx, cancel := context.WithTimeout(parentCtx, 6*time.Minute)
 	defer cancel()
 
 	m.emitProgress(cache.DownloadProgress{
@@ -1441,11 +1633,7 @@ func (m *Manager) runChapterBuild(ch *Chapter, b *chapterBuild) {
 	if clipMap, err := m.tryFetchR2ChapterBundle(ctx, ch); err == nil {
 		fp, durSec, saveErr := m.assembleAndPersist(ch, clipMap)
 		if saveErr == nil {
-			m.catMu.Lock()
-			if m.r2ReadyKeys != nil {
-				m.r2ReadyKeys[ch.FileKey] = true
-			}
-			m.catMu.Unlock()
+			m.markR2Ready(ch.FileKey)
 
 			b.mu.Lock()
 			b.modeResolved = true
@@ -1464,6 +1652,15 @@ func (m *Manager) runChapterBuild(ch *Chapter, b *chapterBuild) {
 			log.Printf("listening: cached %s (%d. %s) from R2 bundle (%ds)", ch.ID, ch.N, ch.Title, durSec)
 			return
 		}
+	}
+	if ctx.Err() != nil {
+		b.mu.Lock()
+		b.err = ctx.Err()
+		b.done = true
+		b.broadcastLocked()
+		b.mu.Unlock()
+		m.emitProgress(cache.DownloadProgress{VideoID: ch.ID, Stage: ""})
+		return
 	}
 
 	// 2) Progressive live-streaming synthesis mode: resolve mode immediately so HTTP callers
@@ -1589,19 +1786,23 @@ func (m *Manager) runChapterBuild(ch *Chapter, b *chapterBuild) {
 
 	if buildErr != nil {
 		b.mu.Lock()
+		wasCanceled := b.canceled || errors.Is(buildErr, context.Canceled)
 		b.err = buildErr
 		b.done = true
 		b.broadcastLocked()
 		b.mu.Unlock()
 		m.emitProgress(cache.DownloadProgress{VideoID: ch.ID, Stage: ""})
-		log.Printf("listening: build %s failed: %v", ch.ID, buildErr)
+		if !wasCanceled {
+			log.Printf("listening: build %s failed: %v", ch.ID, buildErr)
+		}
 		return
 	}
 
-	// Persist completed amplified MP3 + synced transcript to disk, and upload raw whole-chapter bundle to R2 in background.
+	// Persist completed amplified MP3 + synced transcript to disk, and upload raw whole-chapter bundle to R2.
 	b.mu.Lock()
 	rawMP3 := make([]byte, len(b.buf))
 	copy(rawMP3, b.buf)
+	fg := b.foreground
 	b.mu.Unlock()
 
 	durSec := m.rawMP3DurationSec(len(rawMP3))
@@ -1615,12 +1816,33 @@ func (m *Manager) runChapterBuild(ch *Chapter, b *chapterBuild) {
 	}
 	m.saveLyrics(ch.ID, lb.build(ch.ID, true))
 	m.emitDuration(ch.ID, durSec)
+
+	if fg {
+		m.emitProgress(cache.DownloadProgress{
+			VideoID: ch.ID,
+			Stage:   "cached",
+			Percent: 100,
+		})
+		b.mu.Lock()
+		b.filePath = finalPath
+		b.durationSec = durSec
+		b.done = true
+		b.broadcastLocked()
+		b.mu.Unlock()
+
+		log.Printf("listening: synthesized & cached %s (%d. %s, %ds, %.2f MB)",
+			ch.ID, ch.N, ch.Title, durSec, float64(len(fullMP3))/(1024*1024))
+		m.goBg(func() { m.uploadR2ChapterBundle(ch, clipMap) })
+		return
+	}
+
+	// Background preload: finish uploading the whole-chapter bundle to R2 before reporting completion.
+	m.uploadR2ChapterBundle(ch, clipMap)
 	m.emitProgress(cache.DownloadProgress{
 		VideoID: ch.ID,
 		Stage:   "cached",
 		Percent: 100,
 	})
-
 	b.mu.Lock()
 	b.filePath = finalPath
 	b.durationSec = durSec
@@ -1628,39 +1850,186 @@ func (m *Manager) runChapterBuild(ch *Chapter, b *chapterBuild) {
 	b.broadcastLocked()
 	b.mu.Unlock()
 
-	log.Printf("listening: synthesized & cached %s (%d. %s, %ds, %.2f MB)",
+	log.Printf("listening: preloaded & cached %s (%d. %s, %ds, %.2f MB) to disk and R2",
 		ch.ID, ch.N, ch.Title, durSec, float64(len(fullMP3))/(1024*1024))
-	go m.uploadR2ChapterBundle(ch, clipMap)
 }
 
-// Prefetch warms the disk cache for trackID in the background.
-func (m *Manager) Prefetch(trackID string) {
-	n, ok := ParseTrackID(trackID)
-	if !ok {
+func (m *Manager) ensureCachedChapterInR2(ch *Chapter) {
+	if ch == nil || ch.FileKey == "" || m.isR2Ready(ch.FileKey) {
 		return
 	}
-	if _, _, ok := m.cachedMP3Duration(trackID); ok {
+	m.buildMu.Lock()
+	if m.r2Uploading[ch.FileKey] {
+		m.buildMu.Unlock()
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		ch, err := m.getChapter(ctx, n)
-		cancel()
+	m.buildMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(m.rootCtx, 3*time.Minute)
+	defer cancel()
+
+	if keys := m.fetchR2ReadyKeys(ctx); keys != nil {
+		if keys[ch.FileKey] {
+			m.markR2Ready(ch.FileKey)
+			return
+		}
+	} else {
+		return
+	}
+
+	uniq := uniqueClips(ch.Clips)
+	if len(uniq) == 0 {
+		return
+	}
+	clipMap := make(map[string][]byte, len(uniq))
+	const newClipPace = 375 * time.Millisecond // <= 160 new TTS calls/min single-worker fallback
+	for _, c := range uniq {
+		m.buildMu.Lock()
+		busy := m.hasActiveForegroundBuildLocked()
+		m.buildMu.Unlock()
+		if busy {
+			return
+		}
+		t0 := time.Now()
+		b, src, err := m.fetchSingleClip(ctx, c.Voice, c.Text, ch.Link)
 		if err != nil {
 			return
 		}
-		b := m.startOrJoinBuild(ch)
-		for {
-			b.mu.Lock()
-			done := b.done
-			wait := b.notifyCh
-			b.mu.Unlock()
-			if done {
-				return
+		clipMap[clipKey(c.Voice, c.Text)] = b
+		if src == "new" {
+			if wait := newClipPace - time.Since(t0); wait > 0 {
+				time.Sleep(wait)
 			}
-			<-wait
 		}
-	}()
+	}
+	m.uploadR2ChapterBundle(ch, clipMap)
+}
+
+func (m *Manager) triggerQueuedPrefetch() {
+	m.buildMu.Lock()
+	if m.hasActiveForegroundBuildLocked() {
+		m.buildMu.Unlock()
+		return
+	}
+	targetID := m.queuedPrefetchID
+	if targetID == "" || targetID == m.activeTrackID {
+		m.buildMu.Unlock()
+		return
+	}
+	if _, running := m.builds[targetID]; running {
+		m.buildMu.Unlock()
+		return
+	}
+	m.buildMu.Unlock()
+
+	n, ok := ParseTrackID(targetID)
+	if !ok || m.rootCtx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(m.rootCtx, 30*time.Second)
+	if err := m.ensureCatalog(ctx, false); err != nil {
+		cancel()
+		return
+	}
+	m.catMu.Lock()
+	chPtr, exists := m.chapterByNum[n]
+	var ch Chapter
+	if exists {
+		ch = *chPtr
+	}
+	m.catMu.Unlock()
+	cancel()
+	if !exists {
+		m.buildMu.Lock()
+		if m.queuedPrefetchID == targetID {
+			m.queuedPrefetchID = ""
+		}
+		m.buildMu.Unlock()
+		return
+	}
+
+	if _, _, onDisk := m.cachedMP3Duration(targetID); onDisk {
+		m.ensureCachedChapterInR2(&ch)
+		return
+	}
+
+	m.buildMu.Lock()
+	if m.hasActiveForegroundBuildLocked() || m.queuedPrefetchID != targetID {
+		m.buildMu.Unlock()
+		return
+	}
+	m.buildMu.Unlock()
+
+	b := m.startOrJoinBuild(&ch, false)
+	for {
+		b.mu.Lock()
+		done := b.done
+		wait := b.notifyCh
+		b.mu.Unlock()
+		if done {
+			return
+		}
+		<-wait
+	}
+}
+
+// NotifyPlaying informs the listening manager that currentTrackID is now playing (with optional nextTrackID
+// from the player queue). Once currentTrackID is cached, the next listening chapter automatically preloads
+// into both local disk and Cloudflare R2 without competing with the active foreground stream.
+func (m *Manager) NotifyPlaying(currentTrackID, nextTrackID string) {
+	curNum, ok := ParseTrackID(currentTrackID)
+	if !ok {
+		if IsTrackID(nextTrackID) {
+			m.Prefetch(nextTrackID)
+		}
+		return
+	}
+
+	wantNext := ""
+	if IsTrackID(nextTrackID) && nextTrackID != currentTrackID {
+		wantNext = nextTrackID
+	} else if nextTrackID == "" {
+		wantNext = TrackID(curNum + 1)
+	}
+
+	_, _, curOnDisk := m.cachedMP3Duration(currentTrackID)
+
+	m.buildMu.Lock()
+	m.activeTrackID = currentTrackID
+	m.activeSetAt = time.Now()
+	m.queuedPrefetchID = wantNext
+	if curOnDisk {
+		m.cancelBackgroundBuildsLocked(currentTrackID, wantNext)
+	} else {
+		m.cancelBackgroundBuildsLocked(currentTrackID)
+	}
+	m.buildMu.Unlock()
+
+	if curOnDisk {
+		m.goBg(func() {
+			ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
+			ch, err := m.getChapter(ctx, curNum)
+			cancel()
+			if err == nil {
+				m.ensureCachedChapterInR2(ch)
+			}
+			m.triggerQueuedPrefetch()
+		})
+	}
+}
+
+// Prefetch warms the disk and R2 cache for trackID in the background, yielding to any active foreground synthesis.
+func (m *Manager) Prefetch(trackID string) {
+	if !IsTrackID(trackID) {
+		return
+	}
+	m.buildMu.Lock()
+	if trackID != m.activeTrackID {
+		m.queuedPrefetchID = trackID
+		m.cancelBackgroundBuildsLocked(m.activeTrackID, trackID)
+	}
+	m.buildMu.Unlock()
+	m.goBg(m.triggerQueuedPrefetch)
 }
 
 // DurationForCached returns exact duration (seconds) if trackID is already cached on disk.
@@ -1676,6 +2045,12 @@ func (m *Manager) GetProgress(trackID string) (cache.DownloadProgress, bool) {
 	if !IsTrackID(trackID) {
 		return cache.DownloadProgress{}, false
 	}
+	m.buildMu.Lock()
+	if p, ok := m.liveProgress[trackID]; ok {
+		m.buildMu.Unlock()
+		return p, true
+	}
+	m.buildMu.Unlock()
 	if _, _, ok := m.cachedMP3Duration(trackID); ok {
 		return cache.DownloadProgress{
 			VideoID:   trackID,
@@ -1756,7 +2131,30 @@ func (m *Manager) ServeStream(w http.ResponseWriter, r *http.Request, trackID st
 		return
 	}
 
+	m.buildMu.Lock()
+	if m.activeTrackID != trackID {
+		m.activeTrackID = trackID
+		m.activeSetAt = time.Now()
+		m.queuedPrefetchID = TrackID(n + 1)
+	} else if m.queuedPrefetchID == "" {
+		m.queuedPrefetchID = TrackID(n + 1)
+	}
+	wantNext := m.queuedPrefetchID
+	m.buildMu.Unlock()
+
 	if fp, durSec, ok := m.cachedMP3Duration(trackID); ok {
+		m.buildMu.Lock()
+		m.cancelBackgroundBuildsLocked(trackID, wantNext)
+		m.buildMu.Unlock()
+		m.goBg(func() {
+			ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
+			ch, err := m.getChapter(ctx, n)
+			cancel()
+			if err == nil {
+				m.ensureCachedChapterInR2(ch)
+			}
+			m.triggerQueuedPrefetch()
+		})
 		m.emitDuration(trackID, durSec)
 		serveAudioFileOrSeek(w, r, fp, startSec)
 		return
@@ -1768,7 +2166,7 @@ func (m *Manager) ServeStream(w http.ResponseWriter, r *http.Request, trackID st
 		return
 	}
 
-	b := m.startOrJoinBuild(ch)
+	b := m.startOrJoinBuild(ch, true)
 
 	// Wait until R2 bundle probe resolves (either cached to disk or progressive streaming started).
 	for {

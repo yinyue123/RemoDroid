@@ -1387,6 +1387,21 @@ function syncAudioWithState() {
     primeRemoteAudio();
     api('/api/player/play', { method: 'POST', body: JSON.stringify({ index: idx, position: 0 }) }).catch(e => showNotice(e.message, true));
   });
+  if (listeningCatalogData && Array.isArray(listeningCatalogData.tracks)) {
+    let changedReady = false;
+    [state.load, state.prefetch].forEach(info => {
+      if (info && info.stage === 'cached' && String(info.track_id || '').startsWith('cv_listen_')) {
+        const hit = listeningCatalogData.tracks.find(x => x.id === info.track_id);
+        if (hit && !hit.ready) {
+          hit.ready = true;
+          changedReady = true;
+        }
+      }
+    });
+    if (changedReady) {
+      writePageCache('listening:catalog', listeningCatalogData);
+    }
+  }
   if (listeningCatalogData && $('tab-listening') && $('tab-listening').style.display !== 'none') {
     renderListeningView();
   }
@@ -2843,11 +2858,21 @@ function renderListeningView() {
     meta.innerHTML = '<div class="title"></div><div class="sub"></div>';
     meta.querySelector('.title').textContent = t.title;
     meta.querySelector('.sub').textContent = t.artist || t.group || '';
+    const activeLoad = (state.load && state.load.track_id === t.id && state.load.stage === 'downloading')
+      ? state.load
+      : ((state.prefetch && state.prefetch.track_id === t.id && state.prefetch.stage === 'downloading') ? state.prefetch : null);
     if (t.ready) {
       const badge = document.createElement('span');
       badge.className = 'pill online';
       badge.style.marginLeft = '6px';
       badge.textContent = 'Ready';
+      meta.querySelector('.sub').appendChild(badge);
+    } else if (activeLoad) {
+      const badge = document.createElement('span');
+      badge.className = 'pill';
+      badge.style.marginLeft = '6px';
+      const pct = typeof activeLoad.percent === 'number' && activeLoad.percent >= 0 ? ` ${activeLoad.percent}%` : '';
+      badge.textContent = (t.id === curId ? 'Loading' : 'Preloading') + pct;
       meta.querySelector('.sub').appendChild(badge);
     }
     const dur = document.createElement('div');

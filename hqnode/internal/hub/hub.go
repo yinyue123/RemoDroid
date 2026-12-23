@@ -75,6 +75,7 @@ type StateSnapshot struct {
 	QualityMode     string       `json:"quality_mode"`
 	Audio           *AudioSpec   `json:"audio,omitempty"`
 	Load            *LoadInfo    `json:"load,omitempty"`
+	Prefetch        *LoadInfo    `json:"prefetch,omitempty"`
 	Devices         []DeviceInfo `json:"devices"`
 }
 
@@ -119,10 +120,11 @@ type Hub struct {
 	cacheMgr  *cache.Manager
 	stateFile string
 
-	extMatch    func(string) bool
-	extPrefetch func(string)
-	extDuration func(string) int
-	extProgress func(string) (cache.DownloadProgress, bool)
+	extMatch         func(string) bool
+	extPrefetch      func(string)
+	extNotifyPlaying func(currentID, nextID string)
+	extDuration      func(string) int
+	extProgress      func(string) (cache.DownloadProgress, bool)
 
 	target            string
 	preferredTarget   string
@@ -137,9 +139,12 @@ type Hub struct {
 	volume            int
 	qualityMode       string
 
-	devices    map[string]*deviceConn
-	webClients map[*webClient]bool
-	serverLoad map[string]cache.DownloadProgress
+	devices           map[string]*deviceConn
+	webClients        map[*webClient]bool
+	serverLoad        map[string]cache.DownloadProgress
+	lastPrefetchID    string
+	lastPrefetchPct   int
+	lastPrefetchStage string
 }
 
 func normalizeQualityMode(mode string) string {
@@ -189,6 +194,47 @@ func (h *Hub) SetExternalAudio(
 	h.extProgress = progress
 	h.mu.Unlock()
 	go h.fillMissingDurations()
+}
+
+// SetExternalNotifyPlaying registers an optional hook notified with (currentTrackID, nextTrackID)
+// whenever playback starts or resumes, allowing external providers (such as Resume Listening) to
+// serialize foreground synthesis before background preloading the next chapter into R2.
+func (h *Hub) SetExternalNotifyPlaying(fn func(currentID, nextID string)) {
+	h.mu.Lock()
+	h.extNotifyPlaying = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) triggerPrefetchForCurrent(curID, nextID string) {
+	if curID == "" {
+		return
+	}
+	h.mu.Lock()
+	extMatch := h.extMatch
+	extPrefetch := h.extPrefetch
+	extNotify := h.extNotifyPlaying
+	cacheMgr := h.cacheMgr
+	h.mu.Unlock()
+
+	curIsExt := extMatch != nil && extMatch(curID)
+	nextIsExt := nextID != "" && extMatch != nil && extMatch(nextID)
+
+	if curIsExt && extNotify != nil {
+		extNotify(curID, nextID)
+		if nextID != "" && !nextIsExt && cacheMgr != nil {
+			cacheMgr.Prefetch(nextID)
+		}
+		return
+	}
+	if nextID != "" {
+		if nextIsExt {
+			if extPrefetch != nil {
+				extPrefetch(nextID)
+			}
+		} else if cacheMgr != nil {
+			cacheMgr.Prefetch(nextID)
+		}
+	}
 }
 
 // OnExternalProgress forwards download/synthesis progress from an external audio provider to Web UI clients.
@@ -285,13 +331,43 @@ func (h *Hub) fillMissingDurations() {
 
 func (h *Hub) onCacheProgress(p cache.DownloadProgress) {
 	h.mu.Lock()
+	curID := ""
+	if h.index >= 0 && h.index < len(h.queue) {
+		curID = h.queue[h.index].ID
+	}
 	if p.Stage == "" {
 		delete(h.serverLoad, p.VideoID)
-	} else {
-		h.serverLoad[p.VideoID] = p
+		if h.lastPrefetchID == p.VideoID {
+			h.lastPrefetchID = ""
+			h.lastPrefetchPct = -1
+			h.lastPrefetchStage = ""
+			h.broadcastLocked()
+		} else if curID == p.VideoID {
+			h.broadcastLocked()
+		}
+		h.mu.Unlock()
+		return
 	}
-	curMatch := h.index >= 0 && h.index < len(h.queue) && h.queue[h.index].ID == p.VideoID
-	if curMatch {
+
+	h.serverLoad[p.VideoID] = p
+	if curID == p.VideoID {
+		h.broadcastLocked()
+		h.mu.Unlock()
+		return
+	}
+
+	pct := int(math.Round(p.Percent))
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	shouldBroadcast := p.VideoID != h.lastPrefetchID || p.Stage != h.lastPrefetchStage || pct != h.lastPrefetchPct
+	h.lastPrefetchID = p.VideoID
+	h.lastPrefetchPct = pct
+	h.lastPrefetchStage = p.Stage
+	if shouldBroadcast {
 		h.broadcastLocked()
 	}
 	h.mu.Unlock()
@@ -458,6 +534,29 @@ func (h *Hub) snapshotLocked() StateSnapshot {
 			}
 		}
 	}
+	var prefetch *LoadInfo
+	curTrackID := ""
+	if h.index >= 0 && h.index < len(h.queue) {
+		curTrackID = h.queue[h.index].ID
+	}
+	if h.lastPrefetchID != "" && h.lastPrefetchID != curTrackID {
+		if p, ok := h.serverLoad[h.lastPrefetchID]; ok && p.Stage != "" {
+			pct := int(math.Round(p.Percent))
+			if pct < 0 {
+				pct = 0
+			}
+			if pct > 100 {
+				pct = 100
+			}
+			prefetch = &LoadInfo{
+				TrackID:   h.lastPrefetchID,
+				Stage:     p.Stage,
+				Percent:   pct,
+				SpeedBPS:  p.SpeedBPS,
+				Buffering: p.Stage == "downloading",
+			}
+		}
+	}
 	return StateSnapshot{
 		Target:          h.target,
 		Queue:           q,
@@ -469,6 +568,7 @@ func (h *Hub) snapshotLocked() StateSnapshot {
 		QualityMode:     h.qualityMode,
 		Audio:           audioSpec,
 		Load:            load,
+		Prefetch:        prefetch,
 		Devices:         devs,
 	}
 }
@@ -664,6 +764,7 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		dc.info.LoadBPS = msg.LoadBPS
 		dc.info.Buffering = msg.Buffering
 		dc.info.Stalled = msg.Stalled
+		var resumeCurID, resumeNextID string
 		if h.target == devID {
 			prevStatus := h.status
 			h.status = dc.info.Status
@@ -684,6 +785,15 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 				if diff >= 5 || (prevStatus != "paused" && h.status == "paused") {
 					h.saveStateLocked()
 				}
+				if prevStatus != "playing" && h.status == "playing" {
+					resumeCurID = msg.TrackID
+					if resumeCurID == "" && h.index >= 0 && h.index < len(h.queue) {
+						resumeCurID = h.queue[h.index].ID
+					}
+					if h.index >= 0 && h.index+1 < len(h.queue) {
+						resumeNextID = h.queue[h.index+1].ID
+					}
+				}
 			}
 			if volSynced {
 				h.volume = dc.info.Volume
@@ -691,6 +801,9 @@ func (h *Hub) handleDeviceMessage(devID string, raw []byte) {
 		}
 		h.broadcastLocked()
 		h.mu.Unlock()
+		if resumeCurID != "" {
+			h.triggerPrefetchForCurrent(resumeCurID, resumeNextID)
+		}
 		return
 
 	case "track_ended":
@@ -824,10 +937,20 @@ func (h *Hub) AppendQueue(tracks []ytm.Track) {
 	if wasEmpty && len(h.queue) > 0 {
 		h.index = 0
 	}
+	var curID, nextID string
+	if h.status == "playing" && h.index >= 0 && h.index < len(h.queue) {
+		curID = h.queue[h.index].ID
+		if h.index+1 < len(h.queue) {
+			nextID = h.queue[h.index+1].ID
+		}
+	}
 	h.saveStateLocked()
 	h.broadcastLocked()
 	h.mu.Unlock()
 	go h.fillMissingDurations()
+	if curID != "" {
+		h.triggerPrefetchForCurrent(curID, nextID)
+	}
 }
 
 func (h *Hub) ClearQueue() {
@@ -884,21 +1007,11 @@ func (h *Hub) PlayIndex(idx, startSec int) {
 	if idx+1 < len(h.queue) {
 		nextID = h.queue[idx+1].ID
 	}
-	extMatch := h.extMatch
-	extPrefetch := h.extPrefetch
 	h.broadcastLocked()
 	h.mu.Unlock()
 
-	// Prefetch next track in background for gapless playback
-	if nextID != "" {
-		if extMatch != nil && extMatch(nextID) {
-			if extPrefetch != nil {
-				extPrefetch(nextID)
-			}
-		} else if h.cacheMgr != nil {
-			h.cacheMgr.Prefetch(nextID)
-		}
-	}
+	// Prefetch next track in background for gapless playback (serialized after current chapter for TTS listening)
+	h.triggerPrefetchForCurrent(track.ID, nextID)
 
 	if dc != nil {
 		_ = dc.sendJSON(map[string]any{
@@ -947,6 +1060,7 @@ func (h *Hub) Command(action string, value int) {
 		dc = h.devices[target]
 	}
 
+	var resumeCurID, resumeNextID string
 	switch action {
 	case "pause":
 		h.status = "paused"
@@ -956,6 +1070,10 @@ func (h *Hub) Command(action string, value int) {
 	case "resume":
 		if h.index >= 0 && h.index < len(h.queue) {
 			h.status = "playing"
+			resumeCurID = h.queue[h.index].ID
+			if h.index+1 < len(h.queue) {
+				resumeNextID = h.queue[h.index+1].ID
+			}
 			if dc != nil {
 				go dc.sendJSON(map[string]any{"type": "resume"})
 			}
@@ -1031,6 +1149,9 @@ func (h *Hub) Command(action string, value int) {
 
 	h.broadcastLocked()
 	h.mu.Unlock()
+	if resumeCurID != "" {
+		h.triggerPrefetchForCurrent(resumeCurID, resumeNextID)
+	}
 }
 
 // SetQualityMode sets the audio quality policy ("auto", "high", "balanced", "stable")
