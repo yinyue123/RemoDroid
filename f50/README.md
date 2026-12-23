@@ -8,6 +8,9 @@ A lightweight Go daemon and OpenWrt LuCI web interface for ZTE F50 (running `mu3
 - **RTP/SBC Audio Streamer** (`pion/rtp` + `ffmpeg`) — streams audio over the BlueZ `MediaTransport1` L2CAP socket with sample-accurate pacing.
 - **Bluetooth Management** — Classic Bluetooth (BR/EDR) scanning, auto-accepting pairing agent (`DisplayYesNo`) for Tesla/car head units, discoverable mode, and automatic reconnect.
 - **Native OpenWrt LuCI UI** — English interface under **Services → Bluetooth** backed by `rpcd` (`ubus`).
+- **Tesla Wi-Fi hotspot** — F50 uses 5 GHz primary channel 149 (VHT80), within the [149–165 range listed for Model Y in China](https://www.tesla.cn/ownersmanual/2020_2024_modely/zh_cn/GUID-1FE9620C-3D7F-4FD3-BBD9-28DD342AC150.html). The daemon enforces this on startup and when restoring the hotspot, ignoring old `ap_backup.json` values. LuCI checks the live channel on `wlan0`.
+
+Dial **1001** to share cellular data with the car. Dial **1002** to pause the F50 hotspot and connect F50 to your phone. **Phone Hotspot Band** only controls the connection to the phone.
 
 ## Directory Structure
 

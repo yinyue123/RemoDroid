@@ -18,24 +18,27 @@ import (
 
 const (
 	HotspotConfigFile = "/etc/f50-bt/hotspot.json"
-	APBackupFile      = "/etc/f50-bt/ap_backup.json"
 
 	ModeCellular  = "cellular"
 	ModeHotspot   = "hotspot"
 	ModeSwitching = "switching"
+
+	// Tesla China lists 149–165 for 5 GHz. Keep the 80 MHz block on 149–161.
+	teslaAPChannel = "149"
 )
+
+// The phone determines the channel in STA mode. Only the F50 AP uses this lock.
+var apRadioSettings = [...]struct{ key, value string }{
+	{"wireless.radio0.band", "5g"},
+	{"wireless.radio0.channel", teslaAPChannel},
+	{"wireless.radio0.channels", teslaAPChannel},
+	{"wireless.radio0.htmode", "VHT80"},
+}
 
 type HotspotConfig struct {
 	SSID     string `json:"ssid"`
 	Password string `json:"password"`
 	Band     string `json:"band"` // "auto", "5g", "2g"
-}
-
-type APBackup struct {
-	Band     string `json:"band"`
-	Channel  string `json:"channel"`
-	HTMode   string `json:"htmode"`
-	Channels string `json:"channels"`
 }
 
 type Status struct {
@@ -145,12 +148,28 @@ func (m *Manager) Mode() string {
 // so it can never be stranded in STA mode after an unexpected power loss.
 func (m *Manager) bootRecoveryCheck() {
 	time.Sleep(3 * time.Second)
-	apDisabled, _ := runCmd(4*time.Second, "uci", "-q", "get", "wireless.ap0.disabled")
-	staDisabled, _ := runCmd(4*time.Second, "uci", "-q", "get", "wireless.sta0.disabled")
-	if strings.TrimSpace(apDisabled) == "1" || strings.TrimSpace(staDisabled) == "0" {
-		log.Printf("netmode: boot recovery detected STA state; restoring AP + Cellular")
-		_ = m.SwitchToCellular("boot recovery")
+	if err := m.recoverAP(); err != nil {
+		log.Printf("netmode: boot recovery failed: %v", err)
 	}
+}
+
+func (m *Manager) recoverAP() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	// Don't undo a hotspot request made during the startup delay.
+	if m.Mode() != ModeCellular || wirelessOption("wireless.ap0.mode") != "ap" {
+		return nil
+	}
+	if wirelessOption("wireless.ap0.disabled") == "1" || wirelessOption("wireless.sta0.disabled") == "0" {
+		return m.switchToCellularLocked("boot recovery")
+	}
+	// Upgrade existing APs without reloading a correctly configured radio.
+	for _, setting := range apRadioSettings {
+		if wirelessOption(setting.key) != setting.value {
+			return applyAPRadio()
+		}
+	}
+	return nil
 }
 
 // SwitchToHotspot switches wlan0 from AP to STA to connect to the configured phone hotspot.
@@ -197,7 +216,6 @@ func (m *Manager) SwitchToHotspotWithRetries(reason string, maxAttempts int, ret
 
 	m.notify(fmt.Sprintf("Switching to phone hotspot %q (%s)...", cfg.SSID, reason))
 
-	m.ensureAPBackup()
 	m.ensureWWANConfig()
 
 	var bands []string
@@ -256,7 +274,9 @@ func (m *Manager) SwitchToHotspotWithRetries(reason string, maxAttempts int, ret
 
 	// Failed to connect after all attempts -> restore AP + Cellular so user is never locked out.
 	m.notify(fmt.Sprintf("Could not connect to %q after %d attempts; restoring F50 Wi-Fi AP & Cellular...", cfg.SSID, maxAttempts))
-	_ = m.switchToCellularLocked("hotspot timeout fallback")
+	if err := m.switchToCellularLocked("hotspot timeout fallback"); err != nil {
+		return err
+	}
 	return fmt.Errorf("failed to connect to hotspot %q after %d attempts", cfg.SSID, maxAttempts)
 }
 
@@ -315,24 +335,13 @@ func (m *Manager) cancelPending() {
 }
 
 func (m *Manager) switchToCellularLocked(reason string) error {
+	m.mu.Lock()
+	m.mode = ModeSwitching
+	m.mu.Unlock()
 	m.notify(fmt.Sprintf("Switching to Cellular & AP (%s)...", reason))
 
 	_, _ = runCmd(5*time.Second, "ifdown", "wwan")
-	_, _ = runCmd(4*time.Second, "uci", "-q", "set", "wireless.sta0.disabled=1")
-	_, _ = runCmd(4*time.Second, "uci", "set", "wireless.ap0.disabled=0")
-
-	backup := m.loadAPBackup()
-	_, _ = runCmd(4*time.Second, "uci", "set", "wireless.radio0.band="+backup.Band)
-	_, _ = runCmd(4*time.Second, "uci", "set", "wireless.radio0.channel="+backup.Channel)
-	if backup.HTMode != "" {
-		_, _ = runCmd(4*time.Second, "uci", "set", "wireless.radio0.htmode="+backup.HTMode)
-	}
-	if backup.Channels != "" {
-		_, _ = runCmd(4*time.Second, "uci", "set", "wireless.radio0.channels="+backup.Channels)
-	}
-	_, _ = runCmd(4*time.Second, "uci", "commit", "wireless")
-	_, _ = runCmd(12*time.Second, "wifi", "reload")
-
+	err := restoreAP()
 	m.restoreCellularRoute()
 
 	m.mu.Lock()
@@ -342,51 +351,56 @@ func (m *Manager) switchToCellularLocked(reason string) error {
 	m.activeBand = ""
 	m.mu.Unlock()
 
-	m.notify("Switched to Cellular network (AP active)")
+	if err != nil {
+		m.notify("F50 Wi-Fi AP restore failed: " + err.Error())
+		return err
+	}
+	m.notify("Switched to Cellular network (F50 AP on 5 GHz channel " + teslaAPChannel + ")")
 	return nil
 }
 
-func (m *Manager) ensureAPBackup() {
-	if _, err := os.Stat(APBackupFile); err == nil {
-		return
+func wirelessOption(key string) string {
+	out, err := runCmd(4*time.Second, "uci", "-q", "get", key)
+	if err != nil {
+		return ""
 	}
-	band, _ := runCmd(3*time.Second, "uci", "-q", "get", "wireless.radio0.band")
-	ch, _ := runCmd(3*time.Second, "uci", "-q", "get", "wireless.radio0.channel")
-	ht, _ := runCmd(3*time.Second, "uci", "-q", "get", "wireless.radio0.htmode")
-	chs, _ := runCmd(3*time.Second, "uci", "-q", "get", "wireless.radio0.channels")
-
-	bkp := APBackup{
-		Band:     defaultStr(strings.TrimSpace(band), "5g"),
-		Channel:  defaultStr(strings.TrimSpace(ch), "36"),
-		HTMode:   defaultStr(strings.TrimSpace(ht), "VHT80"),
-		Channels: defaultStr(strings.TrimSpace(chs), "36 40 44 48 149 153 157 161 165"),
-	}
-	_ = os.MkdirAll(filepath.Dir(APBackupFile), 0755)
-	if data, err := json.MarshalIndent(bkp, "", "  "); err == nil {
-		_ = os.WriteFile(APBackupFile, data, 0644)
-	}
+	return strings.TrimSpace(out)
 }
 
-func (m *Manager) loadAPBackup() APBackup {
-	def := APBackup{
-		Band:     "5g",
-		Channel:  "36",
-		HTMode:   "VHT80",
-		Channels: "36 40 44 48 149 153 157 161 165",
+func setWirelessOption(key, value string) error {
+	if _, err := runCmd(4*time.Second, "uci", "set", key+"="+value); err != nil {
+		return fmt.Errorf("set %s: %w", key, err)
 	}
-	b, err := os.ReadFile(APBackupFile)
-	if err != nil {
-		return def
+	return nil
+}
+
+func restoreAP() error {
+	// sta0 is created on the first connection to a phone.
+	if wirelessOption("wireless.sta0") != "" {
+		if err := setWirelessOption("wireless.sta0.disabled", "1"); err != nil {
+			return err
+		}
 	}
-	var bkp APBackup
-	if err := json.Unmarshal(b, &bkp); err != nil {
-		return def
+	if err := setWirelessOption("wireless.ap0.disabled", "0"); err != nil {
+		return err
 	}
-	bkp.Band = defaultStr(bkp.Band, def.Band)
-	bkp.Channel = defaultStr(bkp.Channel, def.Channel)
-	bkp.HTMode = defaultStr(bkp.HTMode, def.HTMode)
-	bkp.Channels = defaultStr(bkp.Channels, def.Channels)
-	return bkp
+	return applyAPRadio()
+}
+
+func applyAPRadio() error {
+	// Never restore a legacy ap_backup.json (often channel 36 or auto).
+	for _, setting := range apRadioSettings {
+		if err := setWirelessOption(setting.key, setting.value); err != nil {
+			return err
+		}
+	}
+	if _, err := runCmd(4*time.Second, "uci", "commit", "wireless"); err != nil {
+		return fmt.Errorf("commit wireless: %w", err)
+	}
+	if _, err := runCmd(12*time.Second, "wifi", "reload"); err != nil {
+		return fmt.Errorf("reload Wi-Fi: %w", err)
+	}
+	return nil
 }
 
 func (m *Manager) ensureWWANConfig() {
@@ -506,13 +520,6 @@ func (m *Manager) restoreCellularRoute() {
 	} else {
 		_, _ = runCmd(8*time.Second, "ifup", "wan")
 	}
-}
-
-func defaultStr(v, fallback string) string {
-	if v == "" {
-		return fallback
-	}
-	return v
 }
 
 func runCmd(timeout time.Duration, name string, args ...string) (string, error) {

@@ -3,7 +3,8 @@
 		"description": "Manage F50 Bluetooth audio connections",
 		"read": {
 			"ubus": {
-				"f50bt": [ "status" ]
+				"f50bt": [ "status" ],
+				"iwinfo": [ "info" ]
 			}
 		},
 		"write": {
