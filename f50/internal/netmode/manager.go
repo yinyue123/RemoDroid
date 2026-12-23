@@ -315,7 +315,7 @@ func (m *Manager) HasInternet(checkURL string) bool {
 // to the configured phone hotspot. Returns switched=true if hotspot connection succeeded.
 func (m *Manager) ReconnectIfOffline(checkURL, reason string) (bool, error) {
 	if m.HasInternet(checkURL) {
-		m.notify("Internet is online (" + m.Mode() + "); reconnecting HQNode")
+		m.notify("Internet is online (" + m.Mode() + "); reconnecting Music")
 		return false, nil
 	}
 	m.notify("No internet detected (" + reason + "); attempting phone hotspot...")

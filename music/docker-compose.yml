@@ -1,0 +1,17 @@
+services:
+  music:
+    build: .
+    container_name: music
+    restart: unless-stopped
+    ports:
+      - "8890:8090"
+    environment:
+      - MUSIC_ADDR=:8090
+      - MUSIC_TOKEN=change-me-to-a-secret
+      - MUSIC_CACHE_MB=2048
+      - MUSIC_DNS=1.1.1.1:53,8.8.8.8:53
+      - MUSIC_IFACE=
+      - MUSIC_DNS_IFACE=
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./data:/data

@@ -606,7 +606,7 @@ func (c *Client) runLoop() {
 		}
 		log.Printf("hqclient: connected to %s (%s)", activeURL, role)
 		if c.onNotify != nil {
-			c.onNotify(fmt.Sprintf("Connected to HQNode (%s): %s", role, activeURL))
+			c.onNotify(fmt.Sprintf("Connected to Music (%s): %s", role, activeURL))
 		}
 		go c.SyncCatalog()
 
@@ -1099,7 +1099,7 @@ func (c *Client) PausePlayback() {
 func (c *Client) GeminiWSInfo() (string, string, error) {
 	cfg := c.activeConfig()
 	if cfg.ServerURL == "" {
-		return "", "", fmt.Errorf("HQNode server URL not configured")
+		return "", "", fmt.Errorf("Music server URL not configured")
 	}
 	u, err := url.Parse(cfg.ServerURL)
 	if err != nil {

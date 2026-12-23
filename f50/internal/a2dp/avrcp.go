@@ -242,7 +242,7 @@ func (p *AVRCPPlayer) buildMetadataLocked() map[string]dbus.Variant {
 	}
 	artist := p.track.Artist
 	if artist == "" {
-		artist = "HQNode"
+		artist = "Music"
 	}
 	meta := map[string]dbus.Variant{
 		"mpris:trackid": dbus.MakeVariant(dbus.ObjectPath("/org/f50bt/track/" + tid)),

@@ -304,7 +304,7 @@ return view.extend({
 		if (!this.hqnodeLoaded && st.hqnode) {
 			if (hqEnInput) hqEnInput.checked = !!hq.enabled;
 			if (hqUrlInput) hqUrlInput.value = hq.server_url || '';
-			if (hqTokInput) hqTokInput.placeholder = hq.has_token ? 'Saved (leave blank to keep)' : 'HQNode access token';
+			if (hqTokInput) hqTokInput.placeholder = hq.has_token ? 'Saved (leave blank to keep)' : 'Music access token';
 			this.hqnodeLoaded = true;
 		}
 
@@ -575,19 +575,19 @@ return view.extend({
 			]),
 
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, 'YouTube Music (HQNode Cast Receiver)'),
+				E('h3', {}, 'YouTube Music (Music Cast Receiver)'),
 				E('div', { 'class': 'cbi-section-descr', 'style': 'margin-bottom:10px;' },
-					'Connect F50 outbound to your HQNode server so you can cast YouTube Music directly from the web player to your car Bluetooth speakers.'),
+					'Connect F50 outbound to your Music server so you can cast YouTube Music directly from the web player to your car Bluetooth speakers.'),
 				E('div', { 'class': 'table' }, [
 					E('div', { 'class': 'tr' }, [
 						E('div', { 'class': 'td left', 'style': 'width:30%' }, 'Connection Status'),
 						E('div', { 'class': 'td left' }, E('strong', { 'id': 'f50bt-hq-status' }, 'Loading...'))
 					]),
 					E('div', { 'class': 'tr' }, [
-						E('div', { 'class': 'td left' }, 'Enable HQNode'),
+						E('div', { 'class': 'td left' }, 'Enable Music'),
 						E('div', { 'class': 'td left' }, E('label', {}, [
 							E('input', { 'id': 'f50bt-hq-enabled', 'type': 'checkbox', 'style': 'margin-right:6px;' }),
-							'Auto-connect to HQNode server'
+							'Auto-connect to Music server'
 						]))
 					]),
 					E('div', { 'class': 'tr' }, [
@@ -606,7 +606,7 @@ return view.extend({
 							'id': 'f50bt-hq-token',
 							'type': 'password',
 							'class': 'cbi-input-text',
-							'placeholder': 'HQNode access token',
+							'placeholder': 'Music access token',
 							'style': 'max-width:300px;width:100%;'
 						}))
 					])
@@ -619,7 +619,7 @@ return view.extend({
 							var u = (document.getElementById('f50bt-hq-url') || {}).value || '';
 							var tok = (document.getElementById('f50bt-hq-token') || {}).value || '';
 							self.runAction(function() { return callSetHQNode(en, u, tok); },
-								'Saving HQNode settings and reconnecting...');
+								'Saving Music settings and reconnecting...');
 						}
 					}, 'Save & Connect')
 				])
