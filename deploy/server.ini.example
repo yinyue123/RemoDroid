@@ -74,7 +74,7 @@ realm = remodroid
 max_allocations = 32
 urls =                             ; handed to both sides, e.g. stun:HOST:3478, turn:HOST:3478?transport=udp
 shared_secret =                    ; signs the short-lived TURN credentials (the wizard makes one)
-credential_ttl_minutes = 60
+credential_ttl_minutes = 60        ; new allocations. Active sessions can renew existing built-in relays.
 
 [ice]
 ; More STUN/TURN servers for both sides: "url [username credential]", comma-separated

@@ -64,6 +64,7 @@ struct device {
 
 struct vsession {
     char sid[24];
+    char turn_user[128]; /* exact REST identity issued to both ends of this session */
     device_t *dev;
     conn_t *viewer;
     uint64_t since;

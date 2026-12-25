@@ -13,6 +13,8 @@ import { FakePhone, T, tunBuild } from './fakes.mjs';
 
 const BIN = path.resolve(process.argv[2] || 'build/host');
 const VERBOSE = !!process.env.VERBOSE;
+// Set TEST_TURN_EXPIRY=1 to keep a real session open across a one-minute credential lifetime.
+const checkExpiry = process.env.TEST_TURN_EXPIRY === '1';
 // QEMU=/path/to/qemu-mipsel runs cross-built binaries under user-mode emulation.
 const PRE = process.env.QEMU ? [process.env.QEMU] : [];
 const exe = (name) => [...PRE, path.join(BIN, name)];
@@ -34,28 +36,56 @@ async function until(fn, ms = 5000, what = 'condition') {
     await sleep(50);
   }
 }
-/* One TURN Allocate (RFC 8656) with long-term credentials: the 401 challenge, then the signed request.
- * Resolves to 200 or the error code. */
-function turnAllocate(port, user, pass) {
+/* Keep one client socket from the initial TURN challenge through its renewals. */
+async function turnClient(port, user, pass) {
   const sock = dgram.createSocket('udp4');
   const attr = (t, v) => { const h = Buffer.alloc(4); h.writeUInt16BE(t, 0); h.writeUInt16BE(v.length, 2); return Buffer.concat([h, v, Buffer.alloc((4 - v.length % 4) % 4)]); };
-  const msg = (attrs, key) => {
+  const msg = (method, attrs, key) => {
     const tid = crypto.randomBytes(12), body = Buffer.concat(attrs);
-    const head = len => { const h = Buffer.alloc(20); h.writeUInt16BE(0x0003, 0); h.writeUInt16BE(len, 2); h.writeUInt32BE(0x2112A442, 4); tid.copy(h, 8); return h; };
+    const head = len => { const h = Buffer.alloc(20); h.writeUInt16BE(method, 0); h.writeUInt16BE(len, 2); h.writeUInt32BE(0x2112A442, 4); tid.copy(h, 8); return h; };
     if (!key) return Buffer.concat([head(body.length), body]);
     const mac = crypto.createHmac('sha1', key).update(Buffer.concat([head(body.length + 24), body])).digest();
     return Buffer.concat([head(body.length + 24), body, attr(0x0008, mac)]);
   };
   const read = b => { const out = {}; for (let o = 20; o + 4 <= b.length;) { const t = b.readUInt16BE(o), l = b.readUInt16BE(o + 2); out[t] = b.subarray(o + 4, o + 4 + l); o += 4 + l + ((4 - l % 4) % 4); } return { type: b.readUInt16BE(0), a: out }; };
-  const code = r => r.type === 0x0103 ? 200 : r.a[0x0009] ? r.a[0x0009][2] * 100 + r.a[0x0009][3] : 0;
   const transport = attr(0x0019, Buffer.from([17, 0, 0, 0]));
-  const ask = b => new Promise((res, rej) => { const t = setTimeout(() => rej(new Error('no TURN answer')), 3000); sock.once('message', m => { clearTimeout(t); res(read(m)); }); sock.send(b, port, '127.0.0.1'); });
-  return ask(msg([transport])).then(r => {
+  const ask = (b, decode = read) => new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('no TURN answer')), 3000);
+    sock.once('message', m => { clearTimeout(t); res(decode(m)); });
+    sock.send(b, port, '127.0.0.1');
+  });
+  try {
+    const r = await ask(msg(3, [transport]));
     const realm = r.a[0x0014], nonce = r.a[0x0015];
-    if (!realm || !nonce) return code(r);
-    const key = crypto.createHash('md5').update(`${user}:${realm}:${pass}`).digest();
-    return ask(msg([transport, attr(0x0006, Buffer.from(user)), attr(0x0014, realm), attr(0x0015, nonce)], key)).then(code);
-  }).finally(() => sock.close());
+    if (!realm || !nonce) throw new Error('missing TURN challenge');
+    const request = async (method, attrs, name = user, password = pass) => {
+      const key = crypto.createHash('md5').update(`${name}:${realm}:${password}`).digest();
+      const response = await ask(msg(method, [...attrs, attr(6, Buffer.from(name)), attr(0x14, realm), attr(0x15, nonce)], key));
+      const e = response.a[9];
+      return response.type === (0x100 | method) ? 200 : e ? e[2] * 100 + e[3] : 0;
+    };
+    // XOR-PEER-ADDRESS for 127.0.0.x and the local echo socket.
+    const peer = (x, p) => {
+      const addr = Buffer.from([0, 1, 0, 0, 127 ^ 0x21, 0x12, 0xa4, x ^ 0x42]);
+      addr.writeUInt16BE(p ^ 0x2112, 2);
+      return attr(0x12, addr);
+    };
+    return {
+      allocate: () => request(3, [transport]),
+      refresh: (name, password) => request(4, [attr(13, Buffer.from([0, 0, 2, 88]))], name, password),
+      permission: (p, x = 1) => request(8, [peer(x, p)]),
+      bind: (p, channel = 1) => request(9, [peer(1, p), attr(12, Buffer.from([0x40, channel, 0, 0]))]),
+      echo: () => {
+        const packet = Buffer.concat([Buffer.from([0x40, 1, 0, 12]), crypto.randomBytes(12)]);
+        return ask(packet, m => m.equals(packet));
+      },
+      close: () => sock.close()
+    };
+  } catch (e) { sock.close(); throw e; }
+}
+async function turnAllocate(port, user, pass) {
+  const c = await turnClient(port, user, pass);
+  try { return await c.allocate(); } finally { c.close(); }
 }
 
 function freePort() {
@@ -176,7 +206,7 @@ urls = turn:127.0.0.1:3478?transport=udp
 shared_secret = turnsecret
 listen = 127.0.0.1:${turnPort}
 users = fixed:fixedpw
-credential_ttl_minutes = 60
+credential_ttl_minutes = ${checkExpiry ? 1 : 60}
 [ice]
 extra = turn:192.0.2.9:3478?transport=udp alt altpw
 [keepalive]
@@ -718,6 +748,8 @@ interval_seconds = 2
   ok(await turnAllocate(turnPort, 'fixed', 'wrong') === 401, 'a fixed login with the wrong password is refused');
   const restUser = `${Math.floor(Date.now() / 1000) + 600}:me`;
   ok(await turnAllocate(turnPort, restUser, crypto.createHmac('sha1', 'turnsecret').update(restUser).digest('base64')) === 200, 'a TURN REST login still gets a relay');
+  const expired = `${Math.floor(Date.now() / 1000) - 1}:me`;
+  ok(await turnAllocate(turnPort, expired, crypto.createHmac('sha1', 'turnsecret').update(expired).digest('base64')) === 401, 'an expired REST ticket cannot allocate');
   ok(await turnAllocate(turnPort, 'admin', 'fixedpw') === 401, 'a name that is no fixed login and no REST username is refused');
 
   console.log('session: signaling, UDP relay');
@@ -728,7 +760,28 @@ interval_seconds = 2
   const ice = await viewer.wait(m => m.t === 'session.ice');
   const turn = ice.d.ice_servers[0];
   const expectCred = crypto.createHmac('sha1', 'turnsecret').update(turn.username).digest('base64');
-  ok(turn.credential === expectCred && /^\d+:me$/.test(turn.username), 'TURN credentials use the coturn REST format');
+  ok(turn.credential === expectCred && /^\d+:me\.s_[0-9a-f]{16}$/.test(turn.username) && turn.username.endsWith(sid),
+    'TURN REST identity belongs to this session');
+  const relay = await turnClient(turnPort, turn.username, turn.credential);
+  const peer = dgram.createSocket('udp4');
+  peer.on('message', (m, from) => peer.send(m, from.port, from.address));
+  await new Promise(resolve => peer.bind(0, '127.0.0.1', resolve));
+  const peerPort = peer.address().port;
+  ok(await relay.allocate() === 200 && await relay.permission(peerPort) === 200 && await relay.bind(peerPort) === 200,
+    'the viewer sets up a TURN channel');
+  ok(await relay.echo(), 'UDP data crosses the TURN channel in both directions');
+  ok(await relay.refresh('fixed', 'fixedpw') === 441, 'a different login cannot renew this allocation');
+  if (checkExpiry) {
+    const expires = Number(turn.username.split(':')[0]) * 1000;
+    await sleep(expires - Date.now() + 200);
+    ok(await relay.refresh() === 200 && await relay.permission(peerPort) === 200 && await relay.bind(peerPort) === 200,
+      'the active session renews its allocation, permission and channel after ticket expiry');
+    ok(await relay.echo(), 'UDP data still crosses the renewed TURN channel');
+    ok(await relay.refresh(turn.username, 'wrong') === 401, 'renewals still require the original signature');
+    ok(await relay.permission(peerPort, 2) === 401, 'an expired ticket cannot add a new peer');
+    ok(await relay.bind(peerPort ^ 1, 2) === 401, 'an expired ticket cannot add a new channel');
+    ok(await turnAllocate(turnPort, turn.username, turn.credential) === 401, 'an expired active ticket cannot open a second allocation');
+  }
   const st = await phone.waitFor(e => e.kind === 'ctrl' && e.data.t === 'session.start');
   ok(st.data.sid === sid && st.data.d.quality.mode === 'auto', 'phone receives session.start with quality');
   const offer = await viewer.wait(m => m.t === 'signal' && m.d.type === 'offer');
@@ -745,6 +798,9 @@ interval_seconds = 2
   const took = await second.wait(m => m.t === 'ack' && m.id === 4);
   const ice2 = await second.wait(m => m.t === 'session.ice');
   const kicked = await viewer.wait(m => m.t === 'session.ended');
+  if (checkExpiry) ok(await relay.refresh() === 401, 'takeover ends the old session’s renewal rights');
+  relay.close();
+  peer.close();
   ok(kicked.sid === sid && kicked.d.reason === 'taken_over', 'take over: the first viewer is told why it was disconnected');
   await phone.waitFor(e => e.kind === 'ctrl' && e.data.t === 'session.end' && e.data.sid === sid);
   const st2 = await phone.waitFor(e => e.kind === 'ctrl' && e.data.t === 'session.start' && e.data.sid === took.d.sid);
@@ -849,7 +905,7 @@ interval_seconds = 2
   ok(gone.data.d.reason === 'server_lost', 'losing the server ends the session on the phone, which then locks');
 }
 
-const timer = setTimeout(() => { console.log('  ✗ overall timeout'); failures++; finish(); }, 90000);
+const timer = setTimeout(() => { console.log('  ✗ overall timeout'); failures++; finish(); }, checkExpiry ? 155000 : 90000);
 function finish() {
   clearTimeout(timer);
   for (const p of procs) p.kill('SIGTERM');

@@ -218,7 +218,7 @@ static void extra_ice(cJSON *arr)
     free(list);
 }
 
-static cJSON *ice_servers(const char *user)
+static cJSON *ice_servers(vsession_t *vs)
 {
     cJSON *arr = cJSON_CreateArray();
     if (!S.turn_urls || !*S.turn_urls) {
@@ -233,11 +233,15 @@ static cJSON *ice_servers(const char *user)
         cJSON_AddItemToArray(urls, cJSON_CreateString(u));
     free(list);
     if (S.turn_secret && *S.turn_secret) {
-        /* coturn REST API format: username "<expiry>:<user>", credential base64(HMAC-SHA1). */
-        char uname[128], cred[64];
+        /* The built-in relay needs a distinct REST identity even when one viewer starts
+         * two sessions in the same second. Keep the usual login for external-only setups. */
+        char cred[64];
         uint8_t mac[20];
-        snprintf(uname, sizeof uname, "%llu:%s", (unsigned long long)(rd_now_ms() / 1000 + (uint64_t)S.turn_ttl_min * 60),
-                 user);
+        int builtin = *rd_conf_get(S.conf, "turn", "listen", "") != 0;
+        char *uname = vs->turn_user;
+        snprintf(uname, sizeof vs->turn_user, "%llu:%s%s%s",
+                 (unsigned long long)(rd_now_ms() / 1000 + (uint64_t)S.turn_ttl_min * 60),
+                 vs->viewer->user, builtin ? "." : "", builtin ? vs->sid : "");
         rd_hmac_sha1(S.turn_secret, strlen(S.turn_secret), uname, strlen(uname), mac);
         rd_b64_encode(mac, sizeof mac, cred, sizeof cred);
         cJSON_AddStringToObject(srv, "username", uname);
@@ -318,7 +322,7 @@ static void viewer_session_request(conn_t *c, cJSON *m)
     dev->vs = vs;
     c->vs = vs;
 
-    cJSON *choices = ice_servers(c->user), *ice = cJSON_Duplicate(choices, 1);
+    cJSON *choices = ice_servers(vs), *ice = cJSON_Duplicate(choices, 1);
     pick_turn(ice, cJSON_GetObjectItemCaseSensitive(d, "turn"));
     cJSON *start = msg_new("session.start", 0, vs->sid);
     cJSON *sd = msg_d(start);

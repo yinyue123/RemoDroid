@@ -871,12 +871,13 @@ returns. Nothing ever frees an object while a caller further up the stack still 
 **Issuing credentials** (`hub.c: ice_servers`). On each session request the server computes:
 
 ```
-username   = "<now + credential_ttl_minutes×60>:<user>"            e.g. "1792180800:me"
+username   = "<now + credential_ttl_minutes×60>:<user>.<sid>"      (built-in TURN enabled)
 credential = base64( HMAC-SHA1( [turn] shared_secret, username ) )
 ```
 
-Nothing is stored. The TURN code can recompute the password from the username alone, which is why this scheme
-(the "TURN REST API", also used by coturn) works for both the built-in relay and an external one.
+The hub keeps the exact username with the live signaling session. The session ID distinguishes two
+connections by the same user in the same second. With only external TURN servers configured the username
+remains `<expiry>:<user>`. Both formats use the TURN REST shared secret to derive the password.
 
 **Allocating** (phone side `ice.c`, server side `turn.c: handle_request`):
 
@@ -884,7 +885,7 @@ Nothing is stored. The TURN code can recompute the password from the username al
 phone  Allocate  REQUESTED-TRANSPORT=UDP, LIFETIME=600                       (no credentials)
 server 401 Unauthorized  REALM="remodroid"  NONCE="<32 hex>"
 phone  Allocate  + USERNAME, REALM, NONCE, MESSAGE-INTEGRITY
-         key for MESSAGE-INTEGRITY = MD5("1792180800:me" ":" "remodroid" ":" password)
+         key for MESSAGE-INTEGRITY = MD5(username ":" "remodroid" ":" password)
 server authenticate(): nonce current? expiry in the future? recompute password → key → check HMAC
        open_relay(): bind a UDP socket in relay_min_port..relay_max_port
        Allocate success  XOR-RELAYED-ADDRESS=public_ip:49160  XOR-MAPPED-ADDRESS=<router public ip:port>
@@ -904,6 +905,9 @@ phone  Refresh  LIFETIME=600                                                  (b
 STUN Binding requests on port 3478 are answered too, which gives the phone its srflx candidate.
 
 **Notes:**
+- The ticket lifetime limits new allocations. After expiry, the built-in relay allows a signed renewal
+  from the same client address and port while the exact signaling session and allocation remain active.
+  Only existing, unexpired permissions and channel bindings can be renewed. A takeover ends this right.
 - `public_ip` matters on EC2: the instance only sees its private IP, but the relayed address must be the
   public one.
 - The nonce rotates every hour, and an old nonce gets `438 Stale Nonce`.

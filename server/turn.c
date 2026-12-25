@@ -132,12 +132,30 @@ static int fixed_pass(const char *user, char *pass, size_t cap)
     return found;
 }
 
-/* Long-term credentials: a fixed login, else a TURN REST username. Returns 1 when authenticated. */
-static int authenticate(const struct sockaddr_storage *from, const stun_view_t *v, uint8_t key[16], char *user, size_t ucap)
+/* A REST ticket expires for new allocations. Both ends of an ongoing stream still
+ * need to renew their own allocation, permissions and channel bindings. Only the
+ * original, still live signaling session can authorize those renewals. */
+static int live_renewal(const alloc_t *a, uint16_t method)
 {
+    if (!a || a->expires <= now() ||
+        (method != STUN_REFRESH && method != STUN_CREATE_PERMISSION && method != STUN_CHANNEL_BIND))
+        return 0;
+    for (int i = 0; i < S.ndevices; i++) {
+        const vsession_t *vs = S.devices[i]->vs;
+        if (vs && vs->turn_user[0] && !strcmp(vs->turn_user, a->user))
+            return 1;
+    }
+    return 0;
+}
+
+/* Verify the signature even for renewals. The caller checks allocation ownership and scope. */
+static int authenticate(const struct sockaddr_storage *from, const stun_view_t *v, uint8_t key[16],
+                        char *user, size_t ucap, int *renew_only)
+{
+    *renew_only = 0;
     size_t ul, nl;
     const uint8_t *u = stun_attr(v, STUN_A_USERNAME, &ul), *n = stun_attr(v, STUN_A_NONCE, &nl);
-    if (!u || !n || !stun_attr(v, STUN_A_MESSAGE_INTEGRITY, NULL)) {
+    if (!u || !ul || ul >= ucap || memchr(u, 0, ul) || !n || !stun_attr(v, STUN_A_MESSAGE_INTEGRITY, NULL)) {
         error(from, v, 401, "Unauthorized", 1);
         return 0;
     }
@@ -145,14 +163,15 @@ static int authenticate(const struct sockaddr_storage *from, const stun_view_t *
         error(from, v, 438, "Stale Nonce", 1);
         return 0;
     }
-    snprintf(user, ucap, "%.*s", (int)RD_MIN(ul, ucap - 1), (const char *)u);
+    snprintf(user, ucap, "%.*s", (int)ul, (const char *)u);
     char pass[160];
     if (!fixed_pass(user, pass, sizeof pass)) {
         unsigned long long expiry = strtoull(user, NULL, 10);
-        if (!S.turn_secret || !*S.turn_secret || expiry * 1000 < rd_now_ms()) {
+        if (!S.turn_secret || !*S.turn_secret || !expiry) {
             error(from, v, 401, "Unauthorized", 1);
             return 0;
         }
+        *renew_only = expiry * 1000 < rd_now_ms();
         uint8_t mac[20];
         rd_hmac_sha1(S.turn_secret, strlen(S.turn_secret), user, strlen(user), mac);
         rd_b64_encode(mac, sizeof mac, pass, sizeof pass);
@@ -274,9 +293,14 @@ static void handle_request(const struct sockaddr_storage *from, const stun_view_
     }
     uint8_t key[16];
     char user[256];
-    if (!authenticate(from, v, key, user, sizeof user))
+    int renew_only;
+    if (!authenticate(from, v, key, user, sizeof user, &renew_only))
         return;
     alloc_t *a = find_alloc(from);
+    if (renew_only && !live_renewal(a, method)) {
+        error(from, v, 401, "Unauthorized", 1);
+        return;
+    }
     if (method == STUN_ALLOCATE) {
         if (a) {
             if (!memcmp(a->key, key, 16)) { /* retransmitted Allocate: same answer */
@@ -330,6 +354,10 @@ static void handle_request(const struct sockaddr_storage *from, const stun_view_
         error(from, v, 437, "Allocation Mismatch", 0);
         return;
     }
+    if (strcmp(user, a->user) || memcmp(a->key, key, 16)) {
+        error(from, v, 441, "Wrong Credentials", 0);
+        return;
+    }
     if (method == STUN_REFRESH) {
         uint32_t life = 600;
         stun_get_u32(v, STUN_A_LIFETIME, &life);
@@ -346,6 +374,10 @@ static void handle_request(const struct sockaddr_storage *from, const stun_view_
         struct sockaddr_storage peer;
         if (stun_get_xaddr(v, STUN_A_XOR_PEER_ADDRESS, &peer) < 0) {
             error(from, v, 400, "Bad Request", 0);
+            return;
+        }
+        if (renew_only && !has_perm(a, &peer)) {
+            error(from, v, 401, "Unauthorized", 1);
             return;
         }
         add_perm(a, &peer);
@@ -368,6 +400,10 @@ static void handle_request(const struct sockaddr_storage *from, const stun_view_
                 slot = i;
         if (slot >= 0 && (a->chans[slot].num != num || !addr_equal(&a->chans[slot].peer, &peer))) {
             error(from, v, 400, "Bad Request", 0);
+            return;
+        }
+        if (renew_only && (slot < 0 || a->chans[slot].expires <= now() || !has_perm(a, &peer))) {
+            error(from, v, 401, "Unauthorized", 1);
             return;
         }
         if (slot < 0) {

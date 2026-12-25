@@ -1221,16 +1221,19 @@ open decisions.
 ### Example I — TURN credentials expire mid-session
 
 ```
-credential expires at 1792180800; the session started at 1792177300 (≈58 min before)
-phone → TURN  Refresh (LIFETIME 600) with the old username → 401 Unauthorized
+ticket expires while the stream and allocation are live
+viewer → built-in TURN  Refresh for this allocation → success
+viewer → built-in TURN  Allocate on a new socket with the expired ticket → 401 Unauthorized
 ```
 
-**Behaviour today:** the existing allocation keeps working until its own lifetime runs out. The
-TURN relay doesn't re-check the expiry on Refresh in the current code, so the session survives.
+The panel tags the REST username with the stream's session ID when its built-in relay is enabled.
+After expiry the relay checks that session, the original client address and port, the allocation's
+owner and the signed request. Both ends can renew their existing allocation, live permissions and
+channel bindings. A new peer, a new allocation or a renewal after takeover needs fresh credentials.
+External relays apply their own expiry policy.
 
-**Spec-correct behaviour:** the server rejects the Refresh, and the allocation dies at most 600 s
-later. A fix is to send fresh credentials to the phone during long sessions, or to issue
-credentials for several hours. This is another decision for §13.
+Run `TEST_TURN_EXPIRY=1 node tests/run.mjs build/host` after `make` to test the transition with a
+one-minute ticket.
 
 ### Example J — the phone (not the router) uses its own Wi-Fi (Path B)
 
