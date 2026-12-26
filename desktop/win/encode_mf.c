@@ -24,6 +24,7 @@
 DEFINE_GUID(RD_AVLowLatencyMode, 0x9c27891a, 0xed7a, 0x40e1, 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee);
 DEFINE_GUID(RD_AVEncCommonRateControlMode, 0x1c0608e9, 0x370c, 0x4710, 0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23);
 DEFINE_GUID(RD_AVEncCommonMeanBitRate, 0xf7222374, 0x2144, 0x4815, 0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52);
+DEFINE_GUID(RD_AVEncCommonMaxBitRate, 0x9651eae4, 0x39b9, 0x4ebf, 0x85, 0xef, 0xd7, 0xf4, 0x44, 0xec, 0x74, 0x65);
 DEFINE_GUID(RD_AVEncMPVGOPSize, 0x95f31b26, 0x95a4, 0x41aa, 0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1);
 DEFINE_GUID(RD_IID_ICodecAPI, 0x901db4c7, 0x31ce, 0x41a2, 0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda);
 DEFINE_GUID(RD_AVEncVideoForceKeyFrame, 0x398c1b98, 0x8353, 0x475a, 0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45);
@@ -53,6 +54,13 @@ struct dsk_hwvideo {
     int outputs;
     uint8_t *seqhdr;              /* SPS/PPS (VPS) from the output type */
     UINT32 seqhdr_len;
+    int init_kbps;                /* bitrate the current MFT instance was configured with */
+    int dyn_bitrate_broken;       /* MFT rejects or ignores live AVEncCommonMeanBitRate */
+    uint64_t bitrate_set_ms;      /* last dsk_hwvideo_bitrate call (debounce slider drags) */
+    uint64_t reopen_ms;           /* last MFT open time */
+    uint64_t out_bytes;           /* bytes emitted in current 2 s rate check window */
+    unsigned out_frames;          /* frames emitted in current 2 s rate check window */
+    uint64_t rate_win_ms;         /* start of current 2 s rate check window */
     int com;
 };
 
@@ -65,13 +73,13 @@ static int mf_start(void)
     return mf_started ? 0 : -1;
 }
 
-static void set_u32(ICodecAPI *api, const GUID *k, ULONG v)
+static HRESULT set_u32(ICodecAPI *api, const GUID *k, ULONG v)
 {
     VARIANT var;
     VariantInit(&var);
     V_VT(&var) = VT_UI4;
     V_UI4(&var) = v;
-    ICodecAPI_SetValue(api, k, &var);
+    return ICodecAPI_SetValue(api, k, &var);
 }
 
 static void set_bool(ICodecAPI *api, const GUID *k, int v)
@@ -165,6 +173,7 @@ static int configure(dsk_hwvideo_t *v, IMFActivate *act, char *err, size_t cap)
         set_bool(v->api, &RD_AVLowLatencyMode, 1);
         set_u32(v->api, &RD_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
         set_u32(v->api, &RD_AVEncCommonMeanBitRate, (ULONG)c->kbps * 1000);
+        set_u32(v->api, &RD_AVEncCommonMaxBitRate, (ULONG)c->kbps * 1200);
         set_u32(v->api, &RD_AVEncMPVGOPSize, (ULONG)v->rate_fps * 60); /* keyframes mostly on request */
     }
     UINT64 size = (UINT64)c->width << 32 | (UINT32)c->height, rate = (UINT64)v->rate_fps << 32 | 1;
@@ -199,6 +208,11 @@ static int configure(dsk_hwvideo_t *v, IMFActivate *act, char *err, size_t cap)
         snprintf(err, cap, "%s: NV12 input refused (0x%08lx)", v->name, (unsigned long)hr);
         return -1;
     }
+    if (v->api) { /* some Intel QSV MFTs reset rate control inside SetOutputType */
+        set_u32(v->api, &RD_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
+        set_u32(v->api, &RD_AVEncCommonMeanBitRate, (ULONG)c->kbps * 1000);
+        set_u32(v->api, &RD_AVEncCommonMaxBitRate, (ULONG)c->kbps * 1200);
+    }
     IMFMediaType *cur = NULL; /* SPS/PPS, for keyframes that come without them */
     if (SUCCEEDED(IMFTransform_GetOutputCurrentType(v->mft, 0, &cur))) {
         if (SUCCEEDED(IMFMediaType_GetBlobSize(cur, &MF_MT_MPEG_SEQUENCE_HEADER, &v->seqhdr_len)) && v->seqhdr_len) {
@@ -216,6 +230,12 @@ static int configure(dsk_hwvideo_t *v, IMFActivate *act, char *err, size_t cap)
         v->out_size = (DWORD)c->width * c->height * 3 / 2;
     IMFTransform_ProcessMessage(v->mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     IMFTransform_ProcessMessage(v->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    v->need_input = 0;
+    v->init_kbps = c->kbps;
+    v->reopen_ms = rd_mono_ms();
+    v->out_bytes = 0;
+    v->out_frames = 0;
+    v->rate_win_ms = v->reopen_ms;
     return 0;
 }
 
@@ -234,24 +254,15 @@ static void release_mft(dsk_hwvideo_t *v)
     v->api = NULL;
     v->gen = NULL;
     v->mft = NULL;
+    v->need_input = 0;
     free(v->seqhdr);
     v->seqhdr = NULL;
     v->seqhdr_len = 0;
 }
 
-dsk_hwvideo_t *dsk_hwvideo_open(const dsk_video_cfg_t *c, dsk_au_cb cb, void *ud, char *err, size_t cap)
+static int open_mft(dsk_hwvideo_t *v, char *err, size_t cap)
 {
-    dsk_hwvideo_t *v = calloc(1, sizeof *v);
-    v->cfg = *c;
-    v->cb = cb;
-    v->ud = ud;
-    v->com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
-    if (mf_start() < 0) {
-        snprintf(err, cap, "Media Foundation is not available (Windows N without the Media Feature Pack?)");
-        dsk_hwvideo_close(v);
-        return NULL;
-    }
-    int h265 = c->codec == VC_H265;
+    int h265 = v->cfg.codec == VC_H265;
     char why[200] = "no encoder";
     /* the GPU's encoders, then Microsoft's software one (H.264 only) */
     static const UINT32 kinds[] = { MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SYNCMFT };
@@ -270,6 +281,24 @@ dsk_hwvideo_t *dsk_hwvideo_open(const dsk_video_cfg_t *c, dsk_au_cb cb, void *ud
     }
     if (!v->mft) {
         snprintf(err, cap, "%s", why);
+        return -1;
+    }
+    return 0;
+}
+
+dsk_hwvideo_t *dsk_hwvideo_open(const dsk_video_cfg_t *c, dsk_au_cb cb, void *ud, char *err, size_t cap)
+{
+    dsk_hwvideo_t *v = calloc(1, sizeof *v);
+    v->cfg = *c;
+    v->cb = cb;
+    v->ud = ud;
+    v->com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
+    if (mf_start() < 0) {
+        snprintf(err, cap, "Media Foundation is not available (Windows N without the Media Feature Pack?)");
+        dsk_hwvideo_close(v);
+        return NULL;
+    }
+    if (open_mft(v, err, cap) < 0) {
         dsk_hwvideo_close(v);
         return NULL;
     }
@@ -320,6 +349,8 @@ static void emit(dsk_hwvideo_t *v, IMFSample *s)
         }
         v->outputs++;
         v->n_out++;
+        v->out_bytes += n;
+        v->out_frames++;
         IMFMediaBuffer_Unlock(mb);
     }
     IMFMediaBuffer_Release(mb);
@@ -495,6 +526,37 @@ int dsk_hwvideo_step(dsk_hwvideo_t *v, int timeout_ms)
         v->have_frame = 1;
     }
     uint64_t now = rd_mono_ms();
+    if (now - v->rate_win_ms >= 2000) {
+        uint64_t elapsed = now - v->rate_win_ms;
+        if (!v->dyn_bitrate_broken && v->out_frames >= 10 && v->cfg.kbps > 0 && v->cfg.kbps != v->init_kbps) {
+            int actual_kbps = (int)((v->out_bytes * 8) / elapsed);
+            int over = v->cfg.kbps < v->init_kbps && actual_kbps > v->cfg.kbps * 145 / 100 && actual_kbps > v->cfg.kbps + 400;
+            if (over) {
+                LOGI("video: %s ignored live bitrate %d kbps (output %d kbps); will reopen on bitrate changes",
+                     v->name, v->cfg.kbps, actual_kbps);
+                v->dyn_bitrate_broken = 1;
+            }
+        }
+        v->out_bytes = 0;
+        v->out_frames = 0;
+        v->rate_win_ms = now;
+    }
+    if (v->dyn_bitrate_broken && v->cfg.kbps > 0 && v->cfg.kbps != v->init_kbps &&
+        now - v->bitrate_set_ms >= 350 && now - v->reopen_ms >= 1500) {
+        int diff = v->cfg.kbps > v->init_kbps ? v->cfg.kbps - v->init_kbps : v->init_kbps - v->cfg.kbps;
+        if (diff * 100 >= v->init_kbps * 15) {
+            int old_kbps = v->init_kbps;
+            char why[200] = "";
+            LOGI("video: reopening %s for %d kbps (was %d kbps)", v->name, v->cfg.kbps, old_kbps);
+            release_mft(v);
+            if (open_mft(v, why, sizeof why) < 0) {
+                LOGW("video: reopen failed: %s", why);
+                return -1;
+            }
+            v->want_key = 1;
+            return 0;
+        }
+    }
     /* a changed screen, a keyframe request, or a refresh of a still one every 500 ms */
     if (!v->have_frame || (r == 0 && !v->want_key && now - v->last_in_ms < 500))
         return 0;
@@ -528,8 +590,20 @@ void dsk_hwvideo_keyframe(dsk_hwvideo_t *v) { v->want_key = 1; }
 void dsk_hwvideo_bitrate(dsk_hwvideo_t *v, int kbps)
 {
     v->cfg.kbps = kbps;
-    if (v->api)
-        set_u32(v->api, &RD_AVEncCommonMeanBitRate, (ULONG)kbps * 1000);
+    v->bitrate_set_ms = rd_mono_ms();
+    if (!v->api) {
+        v->dyn_bitrate_broken = 1;
+        return;
+    }
+    HRESULT mod = ICodecAPI_IsModifiable(v->api, &RD_AVEncCommonMeanBitRate);
+    HRESULT hr = set_u32(v->api, &RD_AVEncCommonMeanBitRate, (ULONG)kbps * 1000);
+    set_u32(v->api, &RD_AVEncCommonMaxBitRate, (ULONG)kbps * 1200);
+    if (mod != S_OK || FAILED(hr)) {
+        if (!v->dyn_bitrate_broken)
+            LOGI("video: %s cannot change bitrate live (mod=0x%08lx set=0x%08lx); will reopen",
+                 v->name, (unsigned long)mod, (unsigned long)hr);
+        v->dyn_bitrate_broken = 1;
+    }
 }
 
 void dsk_hwvideo_close(dsk_hwvideo_t *v)

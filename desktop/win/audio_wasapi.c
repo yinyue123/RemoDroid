@@ -6,6 +6,7 @@
 
 #include <audioclient.h>
 #include <mmdeviceapi.h>
+#include <mmsystem.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -129,6 +130,8 @@ static void deliver(loopback_t *d, const BYTE *data, UINT32 frames, DWORD flags)
 
 static DWORD WINAPI capture_thread(void *arg)
 {
+    (void)arg;
+    timeBeginPeriod(1);
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     loopback_t d;
     W.ok = open_dev(&d) == 0;
@@ -161,6 +164,7 @@ static DWORD WINAPI capture_thread(void *arg)
     }
     close_dev(&d);
     CoUninitialize();
+    timeEndPeriod(1);
     return 0;
 }
 

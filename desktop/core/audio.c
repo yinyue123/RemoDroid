@@ -140,7 +140,7 @@ int audio_start(void)
     }
     opus_encoder_ctl(e, OPUS_SET_BITRATE((int)desk_conf_int("desktop", "audio_kbps", 128) * 1000));
     opus_encoder_ctl(e, OPUS_SET_INBAND_FEC(1)); /* the viewer asked for useinbandfec=1 */
-    opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(5));
+    opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(15));
     lock();
     A.enc = e;
     A.have = 0;
