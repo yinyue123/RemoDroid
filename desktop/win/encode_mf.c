@@ -36,6 +36,7 @@ struct dsk_hwvideo {
     char name[128];
     dsk_capture_t *cap;
     IMFTransform *mft;
+    IMFActivate *act;            /* kept so release_mft can call ShutdownObject */
     IMFMediaEventGenerator *gen; /* async MFTs */
     ICodecAPI *api;
     int need_input;               /* async: inputs the MFT asked for */
@@ -144,6 +145,8 @@ static int configure(dsk_hwvideo_t *v, IMFActivate *act, char *err, size_t cap)
         snprintf(err, cap, "%s: cannot start (0x%08lx)", v->name, (unsigned long)hr);
         return -1;
     }
+    v->act = act;
+    IMFActivate_AddRef(v->act);
     IMFAttributes *attrs = NULL;
     UINT32 async = 0;
     if (SUCCEEDED(IMFTransform_GetAttributes(v->mft, &attrs)) && attrs) {
@@ -242,8 +245,14 @@ static int configure(dsk_hwvideo_t *v, IMFActivate *act, char *err, size_t cap)
 static void release_mft(dsk_hwvideo_t *v)
 {
     if (v->mft) {
+        IMFTransform_ProcessMessage(v->mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
         IMFTransform_ProcessMessage(v->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         IMFTransform_ProcessMessage(v->mft, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        IMFShutdown *sd = NULL;
+        if (SUCCEEDED(IMFTransform_QueryInterface(v->mft, &IID_IMFShutdown, (void **)&sd)) && sd) {
+            IMFShutdown_Shutdown(sd);
+            IMFShutdown_Release(sd);
+        }
     }
     if (v->api)
         ICodecAPI_Release(v->api);
@@ -251,9 +260,14 @@ static void release_mft(dsk_hwvideo_t *v)
         IMFMediaEventGenerator_Release(v->gen);
     if (v->mft)
         IMFTransform_Release(v->mft);
+    if (v->act) {
+        IMFActivate_ShutdownObject(v->act);
+        IMFActivate_Release(v->act);
+    }
     v->api = NULL;
     v->gen = NULL;
     v->mft = NULL;
+    v->act = NULL;
     v->need_input = 0;
     free(v->seqhdr);
     v->seqhdr = NULL;
@@ -542,9 +556,12 @@ int dsk_hwvideo_step(dsk_hwvideo_t *v, int timeout_ms)
         v->rate_win_ms = now;
     }
     if (v->dyn_bitrate_broken && v->cfg.kbps > 0 && v->cfg.kbps != v->init_kbps &&
-        now - v->bitrate_set_ms >= 350 && now - v->reopen_ms >= 1500) {
-        int diff = v->cfg.kbps > v->init_kbps ? v->cfg.kbps - v->init_kbps : v->init_kbps - v->cfg.kbps;
-        if (diff * 100 >= v->init_kbps * 15) {
+        now - v->bitrate_set_ms >= 400) {
+        int dropping = v->cfg.kbps < v->init_kbps;
+        int diff = dropping ? v->init_kbps - v->cfg.kbps : v->cfg.kbps - v->init_kbps;
+        int pct = dropping ? 25 : 40;
+        uint64_t cooldown = dropping ? 2000 : 8000;
+        if (diff * 100 >= v->init_kbps * pct && now - v->reopen_ms >= cooldown) {
             int old_kbps = v->init_kbps;
             char why[200] = "";
             LOGI("video: reopening %s for %d kbps (was %d kbps)", v->name, v->cfg.kbps, old_kbps);
