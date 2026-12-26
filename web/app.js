@@ -988,15 +988,21 @@ function rtcRoute(rep, ag) {
   else if (r.candidateType === 'relay') to = `the ${noun()}, behind it`;
   return { mode, proto, from, relay: relay.join(', '), to };
 }
-let prevBytes = 0, prevT = 0;
+let prevBytes = 0, prevT = 0, prevLost = -1, prevRecv = -1;
 async function tickStats() {
   if (st.pc) {
     try {
       const rep = await st.pc.getStats();
+      let totLost = 0, totRecv = 0, hasPkts = false;
       rep.forEach(r => {
+        if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.kind === 'audio')) {
+          totLost += r.packetsLost || 0;
+          totRecv += r.packetsReceived || 0;
+          hasPkts = true;
+        }
         if (r.type === 'inbound-rtp' && r.kind === 'video') {
           const t = r.timestamp, b = r.bytesReceived;
-          if (prevT) st.localStats.kbps = (b - prevBytes) * 8 / (t - prevT);
+          if (prevT && t > prevT && b >= prevBytes) st.localStats.kbps = (b - prevBytes) * 8 / (t - prevT);
           prevBytes = b; prevT = t;
           st.localStats.fps = r.framesPerSecond || 0;
           st.localStats.lost = r.packetsLost || 0;
@@ -1008,17 +1014,30 @@ async function tickStats() {
         if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null)
           st.localStats.rtt = Math.round(r.currentRoundTripTime * 1000);
       });
+      if (hasPkts) {
+        if (prevRecv >= 0 && totRecv >= prevRecv && totLost >= prevLost) {
+          const dL = totLost - prevLost, dR = totRecv - prevRecv;
+          st.localStats.lossPct = (dL + dR) > 0 ? (dL * 100) / (dL + dR) : 0;
+        } else {
+          st.localStats.lossPct = 0;
+        }
+        prevLost = totLost; prevRecv = totRecv;
+      }
       st.localStats.route = rtcRoute(rep, st.phoneStats && st.phoneStats.route);
     } catch (_) {}
+  } else {
+    prevBytes = 0; prevT = 0; prevLost = -1; prevRecv = -1;
+    st.localStats.lossPct = 0;
   }
   const hud = $('#hud');
   hud.hidden = !S.stats;
   const p = st.phoneStats, l = st.localStats;
+  const lossPct = l.lossPct || 0;
   if (S.stats) {
     const dec = l.decoder || (st.hw[(codecLabel() === 'H.265') ? 'h265' : 'h264'] ? 'hardware' : '?');
     hud.innerHTML = DEMO ? `<b>demo</b> · no server<br><span class="dim">input</span> ${st.inputs}<span class="hex">${st.lastHex}</span>` :
       `<b>${Math.round(l.fps || 0)}</b> fps <span class="dim">/ ${p.fps || '—'}</span> · <b>${((l.kbps || 0) / 1000).toFixed(1)}</b> Mbps<br>` +
-      `rtt <b>${l.rtt ?? p.rtt_ms ?? '—'}</b> ms · jb <b>${l.jbMs ?? '—'}</b> ms · lost <b>${l.lost ?? 0}</b><br>` +
+      `rtt <b>${l.rtt ?? p.rtt_ms ?? '—'}</b> ms · jb <b>${l.jbMs ?? '—'}</b> ms · lost <b>${l.lost ?? 0}</b> <span class="dim">(${lossPct.toFixed(1)}%)</span><br>` +
       `${codecLabel()} · ${l.size || '—'} · ${S.mode} <span class="dim">${p.target_kbps ? '→ ' + (p.target_kbps / 1000).toFixed(1) + ' Mbps' : ''}</span><br>` +
       `<span class="dim">path</span> <span class="rtc">${l.route ? l.route.mode : '—'}</span>${l.route ? ` · ${l.route.proto}` : ''}<br>` +
       (l.route ? `<span class="dim">from</span> ${l.route.from}<br>` + (l.route.relay ? `<span class="dim">relay</span> ${l.route.relay}<br>` : '') +
@@ -1027,8 +1046,21 @@ async function tickStats() {
       (tp.on ? `<span class="dim">pad</span> ${tpDiag.last} <span class="dim">· ${tpDiag.downs}↓ ${tpDiag.ups}↑ ${tpDiag.cancels}✕</span><br>` : '') +
       `<span class="dim">panel</span> ${st.panel} · <span class="dim">input</span> ${st.inputs}<span class="hex">${st.lastHex}</span>`;
   }
-  $('#chipText').textContent = st.device ? `${st.device.name}${l.rtt != null ? ' · ' + l.rtt + ' ms' : ''}` : (DEMO ? 'demo' : 'no device');
+  const rateTxt = st.connected && l.kbps != null ? (l.kbps >= 1000 ? `${(l.kbps / 1000).toFixed(1)} Mbps` : `${Math.round(l.kbps)} kbps`) : '';
+  $('#chipText').textContent = st.device
+    ? `${st.device.name}${l.rtt != null ? ' · ' + l.rtt + ' ms' : ''}${rateTxt ? ' · ' + rateTxt : ''}`
+    : (DEMO ? 'demo' : 'no device');
   $('#chipDot').className = 'dot' + (st.connected || DEMO ? '' : ' warn');
+  const lossDot = $('#chipLossDot');
+  if (lossDot) {
+    if (st.connected && lossPct >= 1) {
+      lossDot.hidden = false;
+      lossDot.className = 'dot ' + (lossPct >= 5 ? 'bad' : 'warn');
+      lossDot.title = `Packet loss ${lossPct.toFixed(1)}%`;
+    } else {
+      lossDot.hidden = true;
+    }
+  }
   if (statusRefresh) statusRefresh();
 }
 setInterval(tickStats, 1000);

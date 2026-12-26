@@ -48,9 +48,10 @@ html.lc #video,html.lc #screen{opacity:.4;outline:3px solid #ff0;outline-offset:
 
 .chip{position:fixed;z-index:21;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;touch-action:none;top:calc(env(safe-area-inset-top,0px) + 10px);right:calc(env(safe-area-inset-right,0px) + 10px);
   display:flex;align-items:center;gap:7px;padding:6px 10px 6px 8px;border-radius:999px;border:0;background:rgba(8,10,13,.62);
-  -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);font:500 12px var(--sans);color:#DCE3EA}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(92,208,141,.18)}
+  -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);font:500 12px var(--sans);font-variant-numeric:tabular-nums;color:#DCE3EA}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(92,208,141,.18);flex:none}
 .dot.warn{background:var(--warn);box-shadow:0 0 0 3px rgba(241,182,76,.18)}
+.dot.bad{background:var(--bad);box-shadow:0 0 0 3px rgba(240,114,107,.24)}
 
 .dropzone{position:fixed;z-index:70;inset:12px;border:3px dashed rgba(255,255,255,.75);border-radius:18px;background:rgba(10,132,255,.22);display:flex;align-items:center;justify-content:center;pointer-events:none}
 .dropzone span{color:#fff;font-size:20px;font-weight:600;text-shadow:0 1px 4px rgba(0,0,0,.6);padding:0 24px;text-align:center}
