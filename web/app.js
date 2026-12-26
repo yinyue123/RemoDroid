@@ -656,6 +656,7 @@ function sendScroll(x, y, dx, dy) {
 stage.addEventListener('wheel', e => {
   if (tp.on) { tpWheel(e); return; }
   e.preventDefault();
+  resyncMods(e);
   const [x, y] = norm(e);
   sendScroll(x, y, wheelPx(e.deltaX, e.deltaMode), wheelPx(e.deltaY, e.deltaMode));
 }, { passive: false });
@@ -743,6 +744,7 @@ function deskTouch(type, e) {
 }
 function deskPointer(type, e) {
   if (e.pointerType === 'touch') { deskTouch(type, e); return; }
+  resyncMods(e);
   const [x, y] = norm(e);
   if (type === 'down') {
     e.preventDefault(); closeMenu();
@@ -820,6 +822,24 @@ function remoteMods(m) {
 function keyTarget(e) {
   const t = e.target;
   return !(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)));
+}
+function resyncMods(e) {
+  if (!desk() || !st.connected || (!held && !underMeta.size)) return;
+  const before = remoteMods(held);
+  if (!e.ctrlKey) held &= ~0x11;
+  if (!e.shiftKey) held &= ~0x22;
+  if (!e.altKey) held &= ~0x44;
+  if (!e.metaKey) held &= ~0x88;
+  const after = remoteMods(held);
+  if (!e.metaKey && underMeta.size) {
+    for (const h of underMeta.values()) sendKey(false, h, after);
+    underMeta.clear();
+  }
+  const dropped = before & ~after;
+  if (dropped) {
+    for (let i = 0; i < 8; i++)
+      if (dropped & (1 << i)) sendKey(false, 0xE0 + i, after);
+  }
 }
 function onKey(e, down) {
   if (!desk() || !st.connected || openId || !menu.hidden || !keyTarget(e) || e.isComposing || e.key === 'Process') return;
@@ -1973,6 +1993,7 @@ function tpMouse(e) {
 /* the wheel scrolls at the pointer, in its own direction; Ctrl + wheel (a Mac trackpad's pinch, too) zooms */
 function tpWheel(e) {
   e.preventDefault(); tpMomStop();
+  resyncMods(e);
   const dx = wheelPx(e.deltaX, e.deltaMode), dy = wheelPx(e.deltaY, e.deltaMode);
   if (!e.ctrlKey) { sendScroll(tp.cx, tp.cy, dx * S.tpScroll, dy * S.tpScroll); return; }
   cancelAnimationFrame(tp.zoomRaf);
